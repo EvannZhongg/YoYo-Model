@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from workbench.server import threaded_server_functions
+
 from common.files import atomic_write_text
 from workbench import consecutive_annotation as consecutive
 from workbench import dataset_annotation as base
@@ -144,7 +146,7 @@ def _temporal_group_summary(
 def open_temporal_annotation_dataset(dataset_path: str) -> dict[str, Any]:
     dataset, metadata = _read_temporal_metadata(dataset_path)
     review = _read_temporal_review(dataset, metadata)
-    opened = consecutive.open_consecutive_annotation_dataset(str(dataset), allow_gaps=True)
+    opened = consecutive._open_consecutive_annotation_dataset(dataset, metadata)
     selected_by_group = {
         group_id: set(str(value) for value in entry.get("selected_sample_keys") or [])
         for group_id, entry in review["groups"].items()
@@ -452,7 +454,7 @@ function activateTemporalGroup(index){const groups=state.dataset?.groups||[];if(
     )
     script = script.replace(
         'const canvas = $("#yta-canvas");',
-        'const canvas = $("#yta-canvas");const temporalImageCache=new Map();const temporalSampleCache=new Map();const temporalPrefetch=path=>{if(!path||temporalImageCache.has(path))return;const image=new Image();image.src=fileUrl(path);temporalImageCache.set(path,image);};const temporalSamplePrefetch=key=>{if(!key||temporalSampleCache.has(key)||!state.dataset)return;const pending=server.ui_load_temporal_annotation_sample({dataset_path:state.dataset.dataset_path,sample_key:key});temporalSampleCache.set(key,pending);pending.catch(()=>temporalSampleCache.delete(key));};',
+        'const canvas = $("#yta-canvas");const boundedTemporalCache=()=>{const cache=new Map();const put=cache.set.bind(cache);cache.set=(key,value)=>{cache.delete(key);put(key,value);while(cache.size>5)cache.delete(cache.keys().next().value);return cache;};return cache;};const temporalImageCache=boundedTemporalCache();const temporalSampleCache=boundedTemporalCache();const temporalPrefetch=path=>{if(!path||temporalImageCache.has(path))return;const image=new Image();image.src=fileUrl(path);temporalImageCache.set(path,image);};const temporalSamplePrefetch=key=>{if(!key||temporalSampleCache.has(key)||!state.dataset)return;const pending=server.ui_load_temporal_annotation_sample({dataset_path:state.dataset.dataset_path,sample_key:key});temporalSampleCache.set(key,pending);pending.catch(()=>temporalSampleCache.delete(key));};',
         1,
     )
     script = script.replace(
@@ -474,6 +476,15 @@ function activateTemporalGroup(index){const groups=state.dataset?.groups||[];if(
         'state.sample.annotation=result.annotation;state.sample.reviewed=false;',
         'temporalSampleCache.delete(savedKey);state.sample.annotation=result.annotation;state.sample.reviewed=false;',
         1,
+    )
+    script = script.replace(
+        'function installGroups(result,preferredGroup=""){',
+        'function installGroups(result,preferredGroup=""){temporalImageCache.clear();temporalSampleCache.clear();',
+        1,
+    )
+    script = script.replace(
+        'state.dataset=refreshed;',
+        'temporalImageCache.clear();temporalSampleCache.clear();state.dataset=refreshed;',
     )
     bindings = r'''
 $("#yta-prev-group").onclick=()=>{const index=(state.dataset?.groups||[]).findIndex(item=>item.group_id===state.currentGroup);activateTemporalGroup(index-1);};
@@ -497,7 +508,7 @@ def temporal_annotation_component_kwargs() -> dict[str, Any]:
         "apply_default_css": False,
         "container": False,
         "padding": False,
-        "server_functions": [
+        "server_functions": threaded_server_functions([
             ui_list_temporal_annotation_datasets,
             ui_open_temporal_annotation_dataset,
             ui_load_temporal_annotation_sample,
@@ -507,5 +518,5 @@ def temporal_annotation_component_kwargs() -> dict[str, Any]:
             ui_set_temporal_group_selection,
             ui_select_temporal_group_range,
             ui_preannotate_dataset,
-        ],
+        ]),
     }

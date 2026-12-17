@@ -38,7 +38,7 @@ class TemporalAnnotationWorkbenchTests(unittest.TestCase):
         from workbench.preannotation import ui_preannotate_dataset
 
         component = temporal_annotation_component_kwargs()
-        self.assertIn(ui_preannotate_dataset, component["server_functions"])
+        self.assertIn(ui_preannotate_dataset, [fn.__wrapped__ for fn in component["server_functions"]])
         self.assertNotIn("yta-save-selection", component["value"] + component["js_on_load"])
         self.assertIn("确认本组可用", component["value"])
         self.assertIn("temporalSampleCache.clear()", component["js_on_load"])

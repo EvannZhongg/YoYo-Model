@@ -9,6 +9,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from workbench.server import threaded_server_functions
+
 import gradio as gr
 
 from common.files import atomic_write_text
@@ -748,7 +750,7 @@ function persist(message) {
         currentStoragePath = result.path;
         $("#ysa-session-state").textContent = `已保存到 ${result.path} · 修订 ${revision}`;
       }
-      refreshSessionManager();
+      if ($("#ysa-manager").classList.contains("is-open")) refreshSessionManager();
       if (message) toast(message);
       return result;
     })
@@ -1739,7 +1741,7 @@ element.addEventListener("keydown", event => {
   if (event.code === "ArrowLeft") { event.preventDefault(); $("#ysa-prev").click(); }
   if (event.code === "ArrowRight") { event.preventDefault(); $("#ysa-next").click(); }
 });
-setFamily("positive"); updateTimecode(); refreshSessionManager();
+setFamily("positive"); updateTimecode();
 """
 
 
@@ -1752,14 +1754,14 @@ def score_annotation_component_kwargs() -> dict[str, Any]:
         "apply_default_css": False,
         "container": False,
         "padding": False,
-        "server_functions": [
+        "server_functions": threaded_server_functions([
             save_score_annotation,
             load_score_annotation,
             load_score_annotation_session,
             resolve_score_video_source,
             list_score_annotations,
             delete_score_annotation,
-        ],
+        ]),
     }
 
 

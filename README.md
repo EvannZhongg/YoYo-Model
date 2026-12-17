@@ -172,6 +172,13 @@ manifest 校验仍然启用。需要生成发布归档哈希时，可运行模�
 
 默认地址：<http://127.0.0.1:7866>
 
+Agent 可通过 JSON CLI 读取和修改工作台数据，操作清单与控制边界见 [工作台控制说明](docs/workbench-control.md)：
+
+```powershell
+.\.venv\Scripts\python.exe -m cli.workbench actions
+.\.venv\Scripts\python.exe -m cli.workbench call dataset.list
+```
+
 操作台包含：
 
 - 统一数据集训练与评估

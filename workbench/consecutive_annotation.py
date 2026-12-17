@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from workbench.server import threaded_server_functions
+
 from common.files import atomic_write_text
 from workbench import dataset_annotation as base
 
@@ -32,6 +34,7 @@ def _read_groups(dataset_path: str | Path, *, allow_gaps: bool = False) -> tuple
         raise ValueError("consecutive metadata must contain at least one group")
 
     _, labels_root, _, = base._annotation_roots(dataset)
+    labels_root = labels_root.resolve()
     seen_groups: set[str] = set()
     seen_samples: set[str] = set()
     for group in groups:
@@ -53,7 +56,7 @@ def _read_groups(dataset_path: str | Path, *, allow_gaps: bool = False) -> tuple
             if key.is_absolute() or ".." in key.parts or key.suffix.lower() != ".json":
                 raise ValueError(f"invalid sample key in consecutive group: {key}")
             label_path = (labels_root / key).resolve()
-            if not label_path.is_relative_to(labels_root.resolve()) or not label_path.is_file():
+            if not label_path.is_relative_to(labels_root) or not label_path.is_file():
                 raise ValueError(f"consecutive group points to a missing label: {key.as_posix()}")
             normalized_key = key.as_posix()
             if normalized_key in seen_samples:
@@ -112,6 +115,10 @@ def _group_summary(group: dict[str, Any]) -> dict[str, Any]:
 
 def open_consecutive_annotation_dataset(dataset_path: str, *, allow_gaps: bool = False) -> dict[str, Any]:
     dataset, metadata = _read_groups(dataset_path, allow_gaps=allow_gaps)
+    return _open_consecutive_annotation_dataset(dataset, metadata)
+
+
+def _open_consecutive_annotation_dataset(dataset: Path, metadata: dict[str, Any]) -> dict[str, Any]:
     opened = base.open_annotation_dataset(str(dataset))
     summaries = {sample["key"]: sample for sample in opened["samples"]}
     ordered_samples: list[dict[str, Any]] = []
@@ -357,7 +364,7 @@ def consecutive_annotation_component_kwargs() -> dict[str, Any]:
         "apply_default_css": False,
         "container": False,
         "padding": False,
-        "server_functions": [
+        "server_functions": threaded_server_functions([
             ui_list_consecutive_annotation_datasets,
             ui_open_consecutive_annotation_dataset,
             ui_load_consecutive_annotation_sample,
@@ -365,5 +372,5 @@ def consecutive_annotation_component_kwargs() -> dict[str, Any]:
             ui_set_consecutive_annotation_sample_reviewed,
             ui_select_consecutive_group_range,
             ui_preannotate_dataset,
-        ],
+        ]),
     }
