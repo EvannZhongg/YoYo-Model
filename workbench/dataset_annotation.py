@@ -742,9 +742,10 @@ DATASET_ANNOTATION_CSS = r"""
 .yda h2,.yda h3,.yda p { margin:0; color:var(--ink); }
 .yda h2 { font-size:22px; }
 .yda h3 { font-size:14px; overflow-wrap:anywhere; }
-.yda__header { align-items:end; border-bottom:1px solid var(--line); display:flex; gap:24px; justify-content:space-between; padding:16px 4px; }
-.yda__header p { color:var(--muted); font-size:12px; margin-top:4px; }
-.yda__dataset-picker { align-items:end; display:grid; gap:8px; grid-template-columns:minmax(130px,190px) minmax(180px,280px) auto auto; width:min(760px,78%); }
+.yda__header { align-items:end; border-bottom:1px solid var(--line); display:grid; gap:24px; grid-template-columns:minmax(0,1fr) minmax(0,760px); padding:16px 4px; }
+.yda__header > div { min-width:0; }
+.yda__header p { color:var(--muted); font-size:12px; height:18px; line-height:18px; margin-top:4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.yda__dataset-picker { align-items:end; display:grid; gap:8px; grid-template-columns:minmax(130px,190px) minmax(180px,1fr) auto auto; min-width:0; width:100%; }
 .yda label { color:#505750; display:grid; font-size:11px; font-weight:650; gap:5px; }
 .yda input,.yda select,.yda textarea { background:#fff; border:1px solid #c9d0c9; border-radius:5px; color:var(--ink); min-width:0; padding:7px 9px; width:100%; }
 .yda input,.yda select { height:36px; }
@@ -816,7 +817,7 @@ DATASET_ANNOTATION_CSS = r"""
 .yda__toast { background:#202420; border-radius:5px; bottom:24px; color:#fff; font-size:12px; left:50%; opacity:0; padding:9px 13px; pointer-events:none; position:fixed; transform:translate(-50%,8px); transition:.16s; z-index:50; }
 .yda__toast.is-visible { opacity:1; transform:translate(-50%,0); }
 @media (max-width:1120px) { .yda__workspace { grid-template-columns:210px minmax(0,1fr) 300px; } }
-@media (max-width:820px) { .yda__header { align-items:stretch; flex-direction:column; } .yda__dataset-picker { grid-template-columns:1fr; width:100%; } .yda__workspace { display:flex; flex-direction:column; height:auto; } .yda__sidebar { border-bottom:1px solid var(--line); border-right:0; flex:none; height:270px; } .yda__stage-panel { min-height:520px; } .yda__editor { border-left:0; border-top:1px solid var(--line); max-height:none; min-height:0; overflow:visible; } .yda__editor fieldset { display:block; height:auto; } .yda__editor-scroll { overflow:visible; padding-right:0; } .yda__record { margin-top:12px; } }
+@media (max-width:820px) { .yda__header { align-items:stretch; grid-template-columns:minmax(0,1fr); } .yda__dataset-picker { grid-template-columns:1fr; width:100%; } .yda__workspace { display:flex; flex-direction:column; height:auto; } .yda__sidebar { border-bottom:1px solid var(--line); border-right:0; flex:none; height:270px; } .yda__stage-panel { min-height:520px; } .yda__editor { border-left:0; border-top:1px solid var(--line); max-height:none; min-height:0; overflow:visible; } .yda__editor fieldset { display:block; height:auto; } .yda__editor-scroll { overflow:visible; padding-right:0; } .yda__record { margin-top:12px; } }
 """
 
 
@@ -896,10 +897,42 @@ new ResizeObserver(()=>renderSampleWindow()).observe(sampleList);
 const normalizedDatasetPath = value => String(value||"").replace(/\\/g,"/").replace(/\/+$/,"").toLowerCase();
 const datasetNameFromPath = value => String(value||"").split(/[\\/]/).filter(Boolean).at(-1)||String(value||"");
 function syncDatasetChoice(path){ const select=$("#yda-dataset-select"),normalized=normalizedDatasetPath(path);let option=Array.from(select.options).find(item=>normalizedDatasetPath(item.value)===normalized);if(!option&&path){option=new Option(datasetNameFromPath(path),path);select.add(option);}if(option)select.value=option.value; }
-let datasetListRequest=0,datasetListPending=null;
-async function refreshDatasetOptions(preferredPath=""){ const request=++datasetListRequest;if(!datasetListPending)datasetListPending=server.ui_list_annotation_datasets().finally(()=>{datasetListPending=null;});const datasets=await datasetListPending;if(request!==datasetListRequest)return datasets;const select=$("#yda-dataset-select"),selectedPath=preferredPath||select.value||$("#yda-dataset-path").value.trim();select.replaceChildren();datasets.forEach(item=>select.add(new Option(item.name,item.path)));if(!datasets.length&&!selectedPath)select.add(new Option("未发现数据集",""));syncDatasetChoice(selectedPath);return datasets; }
-async function selectSample(key){ if(state.dirty&&!window.confirm("当前修改尚未保存，确定切换数据吗？"))return; const request=++state.loadSerial;state.image=null;state.zoom=1;zoomAnchor=null;viewport.scrollLeft=0;viewport.scrollTop=0;$("#yda-zoom").value="100";$("#yda-zoom-value").textContent="100%";canvas.classList.remove("is-ready");$("#yda-empty").hidden=false;$("#yda-empty").textContent="正在加载图像...";$("#yda-status").textContent="正在加载标注..."; try{ const result=await server.ui_load_annotation_sample({dataset_path:state.dataset.dataset_path,sample_key:key});if(request!==state.loadSerial)return; state.sample=result; const annotation=result.annotation; state.activeYoyo=cloneYoyo(annotation.active_yoyo); state.backups=(annotation.backup_yoyos||[]).map(cloneYoyo);state.selectedBackup=-1; state.lines=(annotation.string_polylines_pixel||[]).map(line=>line.map(point=>point.map(Number))); state.activeLine=null;state.selectedLine=null;state.history=[];state.dirty=false; $("#yda-dirty").textContent=result.reviewed?"已核验":"已加载"; $("#yda-fields").disabled=false; syncSelectedYoyo(); $("#yda-string-visibility").value=annotation.string_visibility||"uncertain"; const status=annotation.string_review_status||"unresolved"; $("#yda-review-status").value=['approved','reviewed','needs_review','unresolved'].includes(status)?status:"unresolved"; $("#yda-validation").textContent="";state.baseline=editorSnapshot();syncReviewButton();syncResetButton(); const image=new Image(); image.onload=()=>{if(request!==state.loadSerial)return;state.image=image;canvas.classList.add("is-ready");$("#yda-empty").hidden=true;renderCanvas();}; image.onerror=()=>{if(request===state.loadSerial){$("#yda-empty").textContent="图像加载失败";toast("图像加载失败");}}; image.src=fileUrl(result.image_path); state.current=state.samples.findIndex(item=>item.key===key); $("#yda-position").textContent=`${state.current+1} / ${state.samples.length}`; $("#yda-prev").disabled=state.current<=0;$("#yda-next").disabled=state.current>=state.samples.length-1; syncSampleSelection();renderLineList();syncCoordinateInputs(); $("#yda-status").textContent=result.label_path; }catch(error){if(request===state.loadSerial)toast(`加载失败：${error?.message||error}`);} }
-async function openDataset(){ const path=$("#yda-dataset-path").value.trim(); if(!path)return toast("请输入或选择数据集路径");if(state.dirty&&!window.confirm("当前修改尚未保存，确定打开其他数据集吗？"))return; $("#yda-status").textContent="正在扫描数据集..."; try{ const result=await server.ui_open_annotation_dataset({dataset_path:path}); $("#yda-dataset-path").value=result.dataset_path;syncDatasetChoice(result.dataset_path);refreshDatasetOptions(result.dataset_path).catch(error=>toast(`刷新数据集失败：${error?.message||error}`));state.dataset=result;state.samples=result.samples;state.sample=null;state.dirty=false;renderSamples(); $("#yda-status").textContent=`已加载 ${result.sample_count} 条数据${result.error_count?`，${result.error_count} 条无法读取`:''}`; await selectSample(result.samples[0].key); }catch(error){$("#yda-status").textContent="数据集打开失败";toast(error?.message||error);} }
+let datasetListRequest=0,datasetListPending=null,datasetOpenSerial=0,datasetChoiceSerial=0;
+async function refreshDatasetOptions(preferredPath=""){
+  const request=++datasetListRequest,choice=datasetChoiceSerial;
+  if(!datasetListPending)datasetListPending=server.ui_list_annotation_datasets().finally(()=>{datasetListPending=null;});
+  const datasets=await datasetListPending;
+  if(request!==datasetListRequest)return datasets;
+  const select=$("#yda-dataset-select"),selectedPath=(choice===datasetChoiceSerial?preferredPath:"")||select.value||$("#yda-dataset-path").value.trim();
+  const options=datasets.map(item=>({name:item.name,path:item.path}));
+  if(selectedPath&&!options.some(item=>normalizedDatasetPath(item.path)===normalizedDatasetPath(selectedPath)))options.push({name:datasetNameFromPath(selectedPath),path:selectedPath});
+  if(!options.length)options.push({name:"未发现数据集",path:""});
+  const wanted=new Set(options.map(item=>normalizedDatasetPath(item.path)));
+  for(const option of Array.from(select.options))if(!wanted.has(normalizedDatasetPath(option.value)))option.remove();
+  for(const item of options){
+    const option=Array.from(select.options).find(option=>normalizedDatasetPath(option.value)===normalizedDatasetPath(item.path));
+    if(!option)select.add(new Option(item.name,item.path));else if(option.textContent!==item.name)option.textContent=item.name;
+  }
+  syncDatasetChoice(selectedPath);
+  return datasets;
+}
+async function selectSample(key){ if(state.dirty&&!window.confirm("当前修改尚未保存，确定切换数据吗？"))return; const request=++state.loadSerial;state.image=null;state.zoom=1;zoomAnchor=null;viewport.scrollLeft=0;viewport.scrollTop=0;$("#yda-zoom").value="100";$("#yda-zoom-value").textContent="100%";canvas.classList.remove("is-ready");$("#yda-empty").hidden=false;$("#yda-empty").textContent="正在加载图像...";$("#yda-status").textContent="正在加载标注..."; try{ const result=await server.ui_load_annotation_sample({dataset_path:state.dataset.dataset_path,sample_key:key});if(request!==state.loadSerial)return; state.sample=result; const annotation=result.annotation; state.activeYoyo=cloneYoyo(annotation.active_yoyo); state.backups=(annotation.backup_yoyos||[]).map(cloneYoyo);state.selectedBackup=-1; state.lines=(annotation.string_polylines_pixel||[]).map(line=>line.map(point=>point.map(Number))); state.activeLine=null;state.selectedLine=null;state.history=[];state.dirty=false; $("#yda-dirty").textContent=result.reviewed?"已核验":"已加载"; $("#yda-fields").disabled=false; syncSelectedYoyo(); $("#yda-string-visibility").value=annotation.string_visibility||"uncertain"; const status=annotation.string_review_status||"unresolved"; $("#yda-review-status").value=['approved','reviewed','needs_review','unresolved'].includes(status)?status:"unresolved"; $("#yda-validation").textContent="";state.baseline=editorSnapshot();syncReviewButton();syncResetButton(); const image=new Image(); image.onload=()=>{if(request!==state.loadSerial)return;state.image=image;canvas.classList.add("is-ready");$("#yda-empty").hidden=true;renderCanvas();}; image.onerror=()=>{if(request===state.loadSerial){$("#yda-empty").textContent="图像加载失败";toast("图像加载失败");}}; image.src=fileUrl(result.image_path); state.current=state.samples.findIndex(item=>item.key===key); $("#yda-position").textContent=`${state.current+1} / ${state.samples.length}`; $("#yda-prev").disabled=state.current<=0;$("#yda-next").disabled=state.current>=state.samples.length-1; syncSampleSelection();renderLineList();syncCoordinateInputs(); $("#yda-status").textContent=result.label_path;$("#yda-status").title=result.label_path; }catch(error){if(request===state.loadSerial)toast(`加载失败：${error?.message||error}`);} }
+function installDataset(result){state.dataset=result;state.samples=result.samples;state.sample=null;state.dirty=false;renderSamples();$("#yda-status").textContent=`已加载 ${result.sample_count} 条数据${result.error_count?`，${result.error_count} 条无法读取`:''}`;}
+async function openDataset(){
+  const path=$("#yda-dataset-path").value.trim();
+  if(!path)return toast("请输入或选择数据集路径");
+  if(state.dirty&&!window.confirm("当前修改尚未保存，确定打开其他数据集吗？"))return;
+  const request=++datasetOpenSerial,choice=datasetChoiceSerial;
+  state.loadSerial++;
+  $("#yda-status").textContent="正在扫描数据集...";
+  try{
+    const result=await server.ui_open_annotation_dataset({dataset_path:path});
+    if(request!==datasetOpenSerial)return;
+    if(choice===datasetChoiceSerial){$("#yda-dataset-path").value=result.dataset_path;syncDatasetChoice(result.dataset_path);}
+    installDataset(result);
+    await selectSample(state.samples[0].key);
+  }catch(error){if(request!==datasetOpenSerial)return;$("#yda-status").textContent="数据集打开失败";toast(error?.message||error);}
+}
 function finishLine(){ if(state.activeLine===null)return; if(state.lines[state.activeLine].length<2)state.lines.splice(state.activeLine,1); state.activeLine=null;$("#yda-finish-line").disabled=true;markDirty(); }
 function startNewLine(recordHistory=true){ if(!state.image)return toast("请先加载图像");if(state.activeLine!==null)finishLine();if(recordHistory)pushHistory();state.lines.push([]);state.activeLine=state.lines.length-1;state.selectedLine=state.activeLine;state.redrawPending=false;setTool("string");$("#yda-finish-line").disabled=false;renderCanvas();renderLineList();toast("在图像上逐点绘制，双击或点击结束当前绳线"); }
 function deleteSelectedPoint(){const selected=state.selectedPoint;if(!selected||state.selectedLine!==selected.line)return false;const line=state.lines[selected.line];if(!line||selected.point<0||selected.point>=line.length){state.selectedPoint=null;return false;}if(line.length<=2){toast("一条绳线至少保留两个点");return true;}pushHistory();line.splice(selected.point,1);state.selectedPoint=null;markDirty();toast("已删除标注点并连接相邻点");return true;}
@@ -932,15 +965,16 @@ $("#yda-review").onclick=async()=>{if(!state.sample||state.dirty)return;const co
 $("#yda-prev").onclick=()=>{if(state.current>0)selectSample(state.samples[state.current-1].key);}; $("#yda-next").onclick=()=>{if(state.current<state.samples.length-1)selectSample(state.samples[state.current+1].key);};
 $("#yda-search").addEventListener("input",renderSamples);$("#yda-filter").addEventListener("change",renderSamples);$("#yda-open").onclick=openDataset;
 $("#yda-preannotate").onclick=async()=>{const path=$("#yda-dataset-path").value.trim();if(!path)return toast("请先打开数据集");if(state.dirty&&!window.confirm("当前修改尚未保存，确定先运行模型预标注吗？"))return;if(!window.confirm("模型预标注会先备份整个数据集，再覆盖当前标签并全部标记为待审核，确定继续吗？"))return;const button=$("#yda-preannotate");button.disabled=true;$("#yda-status").textContent="正在备份并运行模型预标注...";try{const result=await server.ui_preannotate_dataset({dataset_path:path});const refreshed=await server.ui_open_annotation_dataset({dataset_path:path});state.dataset=refreshed;state.samples=refreshed.samples;state.sample=null;state.dirty=false;renderSamples();$("#yda-status").textContent=`预标注${result.status==="completed"?"完成":"部分完成"}：${result.processed_count}/${result.label_count}，备份 ${result.backup_path}`;await selectSample(refreshed.samples[0].key);toast(result.failure_count?`完成，${result.failure_count} 条失败`:`已完成 ${result.processed_count} 条预标注`);}catch(error){$("#yda-status").textContent="模型预标注失败";toast(error?.message||String(error));}finally{button.disabled=false;}};
-$("#yda-dataset-select").addEventListener("change",event=>{$("#yda-dataset-path").value=event.target.value;});
-["focus","pointerdown"].forEach(name=>$("#yda-dataset-select").addEventListener(name,()=>refreshDatasetOptions($("#yda-dataset-select").value).catch(error=>toast(`刷新数据集失败：${error?.message||error}`))));
+$("#yda-dataset-select").addEventListener("change",event=>{datasetChoiceSerial++;$("#yda-dataset-path").value=event.target.value;});
+$("#yda-dataset-path").addEventListener("input",()=>{datasetChoiceSerial++;});
+["focus","pointerdown"].forEach(name=>$("#yda-dataset-select").addEventListener(name,()=>refreshDatasetOptions().catch(error=>toast(`刷新数据集失败：${error?.message||error}`))));
 viewport.addEventListener("pointermove",event=>{zoomAnchor={x:event.clientX,y:event.clientY};});
 $("#yda-zoom").addEventListener("input",event=>setZoom(Number(event.target.value)));
 viewport.addEventListener("wheel",event=>{if(!state.image)return;event.preventDefault();event.stopPropagation();setZoom(state.zoom*100+(event.deltaY<0?10:-10),{x:event.clientX,y:event.clientY});},{passive:false,capture:true});
 new ResizeObserver(()=>renderCanvas()).observe($("#yda-viewport"));
 element.addEventListener("keydown",event=>{if(event.key!=="Delete"||event.target.matches("input,select,textarea"))return;if(deleteSelectedBackup()||deleteSelectedPoint())event.preventDefault();});
 element.addEventListener("keydown",event=>{if(event.target.matches("input,select,textarea"))return;if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();$("#yda-save").click();return;}if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='z'){event.preventDefault();$("#yda-undo").click();return;}if(event.key.toLowerCase()==='h'){event.preventDefault();toggleAnnotations();}if(event.key==='ArrowLeft'){event.preventDefault();$("#yda-prev").click();}if(event.key==='ArrowRight'){event.preventDefault();$("#yda-next").click();}});
-(async()=>{try{const datasets=await refreshDatasetOptions();if(datasets.length){$("#yda-dataset-path").value=datasets[0].path;syncDatasetChoice(datasets[0].path);await openDataset();}}catch(error){toast(`扫描失败：${error?.message||error}`);}})();
+(async()=>{try{const datasets=await refreshDatasetOptions();if(datasets.length&&datasetChoiceSerial===0&&datasetOpenSerial===0&&!$("#yda-dataset-path").value.trim()){$("#yda-dataset-path").value=datasets[0].path;syncDatasetChoice(datasets[0].path);await openDataset();}}catch(error){toast(`扫描失败：${error?.message||error}`);}})();
 """
 
 
