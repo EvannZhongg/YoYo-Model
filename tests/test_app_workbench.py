@@ -386,11 +386,14 @@ class UnifiedWorkbenchTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             run = Path(directory) / "run"
             run.mkdir()
-            (run / "run_manifest.json").write_text('{"task":"orientation"}', encoding="utf-8")
-            result = workbench_evaluate_v2v3(str(run), "cpu")
-
-        self.assertEqual(result, "ok")
-        self.assertEqual(run_command.call_args.args[0][:3], ["-m", "yoyo_orientation.evaluate", str(run)])
+            for task, evaluator in (
+                ("orientation", "yoyo_orientation.evaluate"),
+                ("binary_semantic_segmentation", "cli.training.evaluate"),
+            ):
+                with self.subTest(task=task):
+                    (run / "run_manifest.json").write_text(json.dumps({"task": task}), encoding="utf-8")
+                    self.assertEqual(workbench_evaluate_v2v3(str(run), "cpu"), "ok")
+                    self.assertEqual(run_command.call_args.args[0][:3], ["-m", evaluator, str(run)])
 
     def test_tracking_gallery_uses_frame_index(self):
         with TemporaryDirectory() as directory:

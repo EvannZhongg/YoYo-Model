@@ -1,7 +1,8 @@
-"""Pixel and tolerance-aware metrics for reviewed thin-string masks."""
+"""Pixel and annotated-centerline metrics for reviewed strings."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -9,12 +10,19 @@ import cv2
 import numpy as np
 import torch
 
+from common.files import sha256_file
 from config import TRACKING_CONFIG
-from string_segmentation.semantic_model import hysteresis_mask, letterbox, semantic_mask_observation
-from video_tracking.sequence_metrics import centerline_pair_metrics
+from string_segmentation.semantic_model import (
+    hysteresis_mask,
+    letterbox_metadata,
+    load_dataset_manifest,
+    semantic_mask_observation,
+)
+from video_tracking.sequence_metrics import annotation_string_polylines, centerline_pair_metrics
 
 
 CENTERLINE_F1_TOLERANCE = 0.005
+CENTERLINE_METRIC = "pooled_annotated_centerline_f1_at_8_source_px"
 
 
 def remove_small_components(mask: np.ndarray, min_pixels: int) -> np.ndarray:
@@ -31,6 +39,13 @@ def remove_small_components(mask: np.ndarray, min_pixels: int) -> np.ndarray:
 
 @torch.inference_mode()
 def collect_probabilities(model, loader, device: str | torch.device) -> list[dict[str, Any]]:
+    dataset = loader.dataset
+    manifest = load_dataset_manifest(dataset.dataset_dir)
+    canonical_root = dataset.dataset_dir.parent
+    if sha256_file(canonical_root / "manifest.json") != manifest["parent_manifest_sha256"]:
+        raise RuntimeError("Canonical manifest does not match the reviewed string view")
+    image_root = dataset.dataset_dir / "images" / dataset.split
+    annotation_root = canonical_root / "canonical" / "labels"
     model.eval()
     samples: list[dict[str, Any]] = []
     for batch in loader:
@@ -40,51 +55,23 @@ def collect_probabilities(model, loader, device: str | torch.device) -> list[dic
         paths = list(batch["image_path"])
         for probability, target, path in zip(probabilities, targets, paths):
             image_path = Path(str(path))
-            encoded = np.fromfile(image_path, dtype=np.uint8)
-            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
-            if image is None:
-                raise RuntimeError(f"Could not read semantic validation image: {image_path}")
+            annotation_path = annotation_root / image_path.relative_to(image_root).with_suffix(".json")
+            annotation = json.loads(annotation_path.read_text(encoding="utf-8"))
+            visibility = annotation["string_visibility"]
+            width, height = annotation["image_size"]
+            present = visibility in {"visible", "partial"}
+            lines = annotation_string_polylines(annotation) if present else []
             samples.append(
                 {
                     "probability": probability.astype(np.float32),
                     "target": (target > 0.5).astype(np.uint8),
                     "image_path": str(path),
-                    "source_shape": (int(image.shape[0]), int(image.shape[1])),
+                    "meta": letterbox_metadata(int(width), int(height), probability.shape[1], probability.shape[0]),
+                    "target_present": present,
+                    "target_polylines": lines if lines or not present else None,
                 }
             )
     return samples
-
-
-def _centerline_pair_from_masks(
-    target: np.ndarray,
-    probability: np.ndarray,
-    threshold: float,
-    low_threshold: float | None,
-    source_shape: tuple[int, int],
-    min_component_pixels: int,
-    max_components: int,
-) -> dict[str, Any]:
-    source_height, source_width = source_shape
-    _, _, meta = letterbox(
-        np.zeros((int(source_height), int(source_width), 3), dtype=np.uint8),
-        probability.shape[1],
-        probability.shape[0],
-    )
-    common_kwargs = {
-        "min_component_pixels": max(1, int(min_component_pixels)),
-        "max_components": max(1, int(max_components)),
-        "max_polyline_points": 64,
-    }
-    target_geometry = semantic_mask_observation(target.astype(np.float32), meta, 0.5, **common_kwargs)
-    prediction_geometry = semantic_mask_observation(
-        probability, meta, threshold, low_threshold=low_threshold, **common_kwargs
-    )
-    return centerline_pair_metrics(
-        (target_geometry or {}).get("polylines") or [],
-        (prediction_geometry or {}).get("polylines") or [],
-        tolerance_px=(8.0,),
-        spacing_px=2.0,
-    )
 
 
 def metrics_at_threshold(
@@ -102,6 +89,7 @@ def metrics_at_threshold(
     negative_false_positive_pixels: list[int] = []
     centerline_target_samples = centerline_prediction_samples = 0
     centerline_target_hits = centerline_prediction_hits = 0
+    centerline_scored_images = 0
     kernel_size = max(1, tolerance_px * 2 + 1)
     kernel = np.ones((kernel_size, kernel_size), dtype=np.uint8)
     image_rows = []
@@ -124,8 +112,18 @@ def metrics_at_threshold(
             prediction_dilated = cv2.dilate(prediction, kernel, iterations=1)
             tolerant_prediction_match += int(np.logical_and(prediction, target_dilated).sum())
             tolerant_target_match += int(np.logical_and(target, prediction_dilated).sum())
-        target_present = target_count > 0
-        prediction_present = pred_count > 0
+        geometry = semantic_mask_observation(
+            sample["probability"],
+            sample["meta"],
+            threshold,
+            min_component_pixels=max(1, int(min_component_pixels)),
+            max_components=max(1, int(max_components)),
+            max_polyline_points=64,
+            low_threshold=low_threshold,
+        )
+        predicted_lines = (geometry or {}).get("polylines") or []
+        target_present = sample["target_present"]
+        prediction_present = bool(predicted_lines)
         if target_present and prediction_present:
             image_tp += 1
         elif prediction_present:
@@ -136,20 +134,15 @@ def metrics_at_threshold(
             image_tn += 1
         if not target_present:
             negative_false_positive_pixels.append(pred_count)
-        centerline = _centerline_pair_from_masks(
-            target,
-            sample["probability"],
-            threshold,
-            low_threshold,
-            tuple(sample.get("source_shape", prediction.shape)),
-            min_component_pixels,
-            max_components,
-        )
-        centerline_tolerance = centerline["tolerances"]["8"]
-        centerline_target_samples += int(centerline["target_samples"])
-        centerline_prediction_samples += int(centerline["prediction_samples"])
-        centerline_target_hits += int(centerline_tolerance["target_hits"])
-        centerline_prediction_hits += int(centerline_tolerance["prediction_hits"])
+        target_lines = sample["target_polylines"]
+        if target_lines is not None:
+            centerline_scored_images += 1
+            centerline = centerline_pair_metrics(target_lines, predicted_lines, tolerance_px=(8.0,), spacing_px=2.0)
+            centerline_tolerance = centerline["tolerances"]["8"]
+            centerline_target_samples += centerline["target_samples"]
+            centerline_prediction_samples += centerline["prediction_samples"]
+            centerline_target_hits += centerline_tolerance["target_hits"]
+            centerline_prediction_hits += centerline_tolerance["prediction_hits"]
         image_rows.append(
             {
                 "image_path": sample["image_path"],
@@ -209,8 +202,11 @@ def metrics_at_threshold(
             "tn": image_tn,
         },
         "centerline": {
-            "metric": "pooled_centerline_f1_at_8_source_px",
+            "metric": CENTERLINE_METRIC,
             "tolerance_px": 8,
+            "sample_spacing_px": 2,
+            "scored_images": centerline_scored_images,
+            "excluded_mask_only_images": len(image_rows) - centerline_scored_images,
             "precision": round(centerline_precision, 6),
             "recall": round(centerline_recall, 6),
             "f1": round(centerline_f1, 6),
@@ -259,6 +255,8 @@ def select_threshold(
     min_component_pixels: int = 8,
     max_components: int = TRACKING_CONFIG.string_max_components,
 ) -> tuple[float, dict[str, Any], list[dict[str, Any]]]:
+    if not any(sample["target_polylines"] for sample in samples):
+        raise RuntimeError("Threshold selection requires reviewed validation centerlines")
     # Thin-string models often need a high operating threshold: the negative
     # class is visually dominated by dark fabric and stage graphics, so a
     # lower threshold can produce large false-positive components.

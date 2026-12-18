@@ -69,7 +69,7 @@ def _polylines(value: Any) -> list[list[list[float]]]:
     return result
 
 
-def _annotation_polylines(annotation: dict[str, Any]) -> list[list[list[float]]]:
+def annotation_string_polylines(annotation: dict[str, Any]) -> list[list[list[float]]]:
     lines = _polylines(annotation.get("string_polylines_pixel"))
     if lines:
         return lines
@@ -487,7 +487,7 @@ def _known_targets(annotation: dict[str, Any]) -> tuple[bool, list[float] | None
         )
     else:
         yoyo_known = False
-    lines = _annotation_polylines(annotation)
+    lines = annotation_string_polylines(annotation)
     string_visibility = str(annotation.get("string_visibility") or "")
     string_state = str(annotation.get("string_review_status") or annotation.get("review_status") or "")
     string_known = bool(lines) or (string_visibility == "not_visible" and string_state in KNOWN_REVIEW_STATES)

@@ -200,13 +200,12 @@ class LetterboxMeta:
     scale: float
 
 
-def letterbox(
-    image: np.ndarray,
+def letterbox_metadata(
+    width: int,
+    height: int,
     target_width: int,
     target_height: int,
-    mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray | None, LetterboxMeta]:
-    height, width = image.shape[:2]
+) -> LetterboxMeta:
     if width <= 0 or height <= 0:
         raise ValueError("Cannot letterbox an empty image")
     scale = min(target_width / width, target_height / height)
@@ -214,15 +213,7 @@ def letterbox(
     resized_height = max(1, int(round(height * scale)))
     pad_x = (target_width - resized_width) // 2
     pad_y = (target_height - resized_height) // 2
-    resized_image = cv2.resize(image, (resized_width, resized_height), interpolation=cv2.INTER_AREA)
-    canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
-    canvas[pad_y : pad_y + resized_height, pad_x : pad_x + resized_width] = resized_image
-    mask_canvas = None
-    if mask is not None:
-        resized_mask = cv2.resize(mask, (resized_width, resized_height), interpolation=cv2.INTER_NEAREST)
-        mask_canvas = np.zeros((target_height, target_width), dtype=np.uint8)
-        mask_canvas[pad_y : pad_y + resized_height, pad_x : pad_x + resized_width] = resized_mask
-    meta = LetterboxMeta(
+    return LetterboxMeta(
         original_width=width,
         original_height=height,
         target_width=target_width,
@@ -233,6 +224,26 @@ def letterbox(
         pad_y=pad_y,
         scale=scale,
     )
+
+
+def letterbox(
+    image: np.ndarray,
+    target_width: int,
+    target_height: int,
+    mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, LetterboxMeta]:
+    height, width = image.shape[:2]
+    meta = letterbox_metadata(width, height, target_width, target_height)
+    resized_width, resized_height = meta.resized_width, meta.resized_height
+    pad_x, pad_y = meta.pad_x, meta.pad_y
+    resized_image = cv2.resize(image, (resized_width, resized_height), interpolation=cv2.INTER_AREA)
+    canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    canvas[pad_y : pad_y + resized_height, pad_x : pad_x + resized_width] = resized_image
+    mask_canvas = None
+    if mask is not None:
+        resized_mask = cv2.resize(mask, (resized_width, resized_height), interpolation=cv2.INTER_NEAREST)
+        mask_canvas = np.zeros((target_height, target_width), dtype=np.uint8)
+        mask_canvas[pad_y : pad_y + resized_height, pad_x : pad_x + resized_width] = resized_mask
     return canvas, mask_canvas, meta
 
 

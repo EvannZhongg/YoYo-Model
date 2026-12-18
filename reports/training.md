@@ -54,18 +54,24 @@ pooled 统计由 `tmp/full_rescue_consecutive/summary.json` 生成；Jakub 来�
 
 ### 绳线分割与追踪
 
-生产权重从上一版 MobileNetV3-FPN 以 `960×544` 继续训练 4 轮，在 `1088×608` 验证
-集选择第 4 轮及阈值 `0.92`。数据为来源隔离的 829/178/179 张 reviewed train/val/test，
-初始化血缘对 val/test 的训练来源重叠均为空。
+生产权重从上一版 MobileNetV3-FPN 以 `960×544` 继续训练 4 轮，部署使用第 4 轮权重
+及阈值 `0.92`。数据为来源隔离的 829/178/179 张 reviewed train/val/test，
+初始化血缘对 val/test 的训练来源重叠均为空。静态复评使用 `1088×608` 输入，组件
+至少包含 8 个输入像素，每张图最多保留 32 个组件。两版权重各用原 checkpoint 阈值。
 
-| 静态集 | Centerline P / R / F1@8 | Presence F1 | Pixel Dice |
-| --- | ---: | ---: | ---: |
-| val | 0.875815 / 0.830964 / 0.852800 | 0.984894 | 0.674642 |
-| test | 0.904688 / 0.860282 / 0.881926 | 0.982353 | 0.700606 |
-| 上一权重 test | 0.894728 / 0.857238 / 0.875582 | 0.982353 | 0.689983 |
+静态 Centerline F1@8 直接在原图人工折线和解码后的模型折线上每隔 2 px 采样，汇总
+已知有绳和无绳图的命中点数。Presence 根据标注可见性和解码后是否存在线段统计。
 
-主连续集使用 10 段、8 个来源的 927 帧，复用生产颜色/亮脊补线、语义调度与 LK 传播条件，
-两边均使用同一标注球框和 `1088×608` 输入。Centerline F1 对已审核的有绳帧按 2 px 间隔
+| 静态集 | 阈值 | Centerline P / R / F1@8 | Presence F1 | Pixel Dice |
+| --- | ---: | ---: | ---: | ---: |
+| 上一权重 val | 0.9453 | 0.867566 / 0.827982 / 0.847312 | 0.984894 | 0.663194 |
+| 当前权重 val | 0.92 | 0.878438 / 0.830186 / 0.853631 | 0.984894 | 0.674642 |
+| 上一权重 test | 0.9453 | 0.904779 / 0.847997 / 0.875468 | 0.982353 | 0.689983 |
+| 当前权重 test | 0.92 | 0.914143 / 0.851061 / 0.881475 | 0.982353 | 0.700606 |
+
+主连续集使用 10 段、8 个来源的 927 帧，其中 684 帧来自训练见过的来源。回放复用生产
+颜色/亮脊补线、语义调度与 LK 传播条件，两边均使用同一标注球框和 `1088×608` 输入。
+主表 Centerline F1 对已审核的有绳帧按 2 px 间隔
 累加采样点。Chamfer 和 HD95 按同时有目标和预测的帧求均值。缺失帧计入召回及恢复统计。
 
 | 配对评估 | Centerline F1@2 / @4 / @8 | F1@8 P / R | Chamfer / HD95（px） | 最长缺失 / 最大恢复（帧） |
@@ -122,7 +128,7 @@ Recall 为 `0.897801`，预测切换数为 `6`；最弱来源“邬聪聪” Acc
 - 检测时序救援完整连续集评估：`tmp/full_rescue_consecutive/summary.json`
 - 连续集评估入口：`cli/tracking/evaluate_sequence.py`
 - 绳线训练：`runs/experiments/semantic_resolution_960x544_s20261114/run_manifest.json`
-- 绳线静态评估：`tmp/string_resolution_20261114/static_scale_960/test_semantic_metrics.json`
+- 绳线静态复评使用 `.\.venv\Scripts\python.exe -m cli.training.evaluate <run-dir> --device 0 --split <val-or-test>`，指标为运行目录内的 `<split>_semantic_metrics_v2.json`。上一权重运行目录为 `runs/experiments/semantic_retrain_manifest2689_e12_s20260830`。
 - 绳线连续集评估：`tmp/string_resolution_20261114/continuous_scale_960/pooled.json`
 - 绳线独立短片段评估：`tmp/string_resolution_20261114/secondary_scale_960/pooled.json`
 - 绳线晋升吞吐：`tmp/string_resolution_20261114/full_model_960_fps.json`

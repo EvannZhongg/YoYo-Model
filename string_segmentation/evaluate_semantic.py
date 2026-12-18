@@ -88,6 +88,7 @@ def _prediction_sheet(
     threshold: float,
     output: Path,
     low_threshold: float | None = None,
+    min_component_pixels: int = 8,
 ) -> Path:
     cell_width, image_height, text_height = 480, 272, 58
     columns = 2
@@ -101,7 +102,7 @@ def _prediction_sheet(
         image, _, _ = letterbox(image, target_width, target_height)
         target = (sample["target"] > 0).astype(np.uint8)
         prediction = remove_small_components(
-            hysteresis_mask(sample["probability"], threshold, low_threshold), 8
+            hysteresis_mask(sample["probability"], threshold, low_threshold), min_component_pixels
         )
         overlay = image.copy()
         overlay[target > 0] = (40, 210, 40)
@@ -141,11 +142,22 @@ def evaluate(
     low_threshold: float | None = None,
     max_components: int = TRACKING_CONFIG.string_max_components,
     inference_scale: float = TRACKING_CONFIG.string_inference_scale,
+    workers: int = 0,
 ) -> dict[str, Any]:
     weights = Path(weights)
     dataset_dir = Path(dataset_dir)
     device = resolve_device(device_value)
     model, checkpoint = load_checkpoint(weights, device)
+    manifest_path = dataset_dir / "manifest.json"
+    current_manifest_hash = sha256_file(manifest_path)
+    checkpoint_manifest_hash = str(checkpoint.get("dataset_manifest_sha256", ""))
+    dataset_matches_checkpoint, mismatch_warning = _check_dataset_manifest(
+        checkpoint_manifest_hash,
+        current_manifest_hash,
+        allow_dataset_mismatch,
+    )
+    if mismatch_warning:
+        warnings.warn(mismatch_warning, RuntimeWarning, stacklevel=2)
     config = checkpoint["model_config"]
     inference_scale = float(inference_scale)
     if not 0.5 <= inference_scale <= 2.0:
@@ -160,7 +172,7 @@ def evaluate(
         int(config.get("min_mask_width_px", 1)),
         augment=False,
     )
-    loader = DataLoader(dataset, batch_size=2, shuffle=False, num_workers=0, pin_memory=device.type == "cuda")
+    loader = DataLoader(dataset, batch_size=2, shuffle=False, num_workers=workers, pin_memory=device.type == "cuda")
     threshold = float(
         checkpoint.get("threshold", 0.5) if threshold_override is None else threshold_override
     )
@@ -173,26 +185,17 @@ def evaluate(
         low_threshold=low_threshold,
         max_components=max(1, int(max_components)),
     )
-    manifest_path = dataset_dir / "manifest.json"
-    current_manifest_hash = sha256_file(manifest_path)
-    checkpoint_manifest_hash = str(checkpoint.get("dataset_manifest_sha256", ""))
-    dataset_matches_checkpoint, mismatch_warning = _check_dataset_manifest(
-        checkpoint_manifest_hash,
-        current_manifest_hash,
-        allow_dataset_mismatch,
-    )
-    if mismatch_warning:
-        warnings.warn(mismatch_warning, RuntimeWarning, stacklevel=2)
     run_dir = Path(output_dir) if output_dir is not None else weights.parent.parent
     run_dir.mkdir(parents=True, exist_ok=True)
     suffix = _artifact_suffix(dataset_matches_checkpoint, current_manifest_hash, threshold_override, low_threshold)
-    sheet_path = run_dir / f"{split}_semantic_predictions{suffix}.jpg"
-    _prediction_sheet(samples, threshold, sheet_path, low_threshold)
+    sheet_path = run_dir / f"{split}_semantic_predictions_v2{suffix}.jpg"
+    _prediction_sheet(samples, threshold, sheet_path, low_threshold, min_component_pixels)
     result = {
-        "schema_version": "1.0",
+        "schema_version": "yoyo_semantic_string_evaluation_v2",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "task": "binary_semantic_segmentation",
         "split": split,
+        "sample_count": metrics["sample_count"],
         "weights": str(weights.resolve()),
         "weights_sha256": sha256_file(weights),
         "min_component_pixels": int(min_component_pixels),
@@ -212,10 +215,11 @@ def evaluate(
         "limitations": [
             "The independent split is very small and does not establish production reliability.",
             "Exact pixel metrics are strict for thin strings; tolerant metrics use a 3-pixel radius and are reported separately.",
-            "Canonical validation ranking uses pooled centerline F1 at an 8 source-pixel tolerance after mask skeletonization; consecutive evaluation additionally includes final tracking post-processing.",
+            "Centerline F1 uses the original annotated polylines and decoded model geometry, sampled every 2 source pixels.",
+            "Reviewed negative frames contribute predicted geometry to the precision denominator. Positive mask-only frames contribute to pixel and presence metrics.",
         ],
     }
-    output = run_dir / f"{split}_semantic_metrics{suffix}.json"
+    output = run_dir / f"{split}_semantic_metrics_v2{suffix}.json"
     output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     result["metrics_path"] = str(output.resolve())
     return result

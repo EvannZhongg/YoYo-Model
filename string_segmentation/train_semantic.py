@@ -19,6 +19,7 @@ from common.files import sha256_file
 from config import SEMANTIC_STRING_CONFIG, TRACKING_CONFIG
 from string_segmentation.device import resolve_device
 from string_segmentation.semantic_metrics import (
+    CENTERLINE_METRIC,
     balanced_validation_key,
     collect_probabilities,
     select_threshold,
@@ -568,7 +569,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         },
         "selection": {
             "split": "val",
-            "metric": "centerline_f1_at_8_source_px_tolerance_0p005_then_presence_then_negative_fp_then_tolerant_f1_then_pixel_dice",
+            "metric": f"{CENTERLINE_METRIC}_tolerance_0p005_then_presence_then_negative_fp_then_tolerant_f1_then_pixel_dice",
             "best_epoch": best_epoch,
             "threshold": best_threshold,
             "metrics": best_metrics,

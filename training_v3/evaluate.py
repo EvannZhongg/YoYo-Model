@@ -83,7 +83,12 @@ def evaluate_run(
     run_dir = run_dir.resolve()
     run_manifest_path = run_dir / "run_manifest.json"
     run_manifest = json.loads(run_manifest_path.read_text(encoding="utf-8"))
+    task = str(run_manifest["task"])
     checkpoint_dataset_manifest_path = Path(run_manifest["dataset_manifest"])
+    if task == "binary_semantic_segmentation" and dataset_dir is not None:
+        semantic_view = dataset_dir / "string_segmentation"
+        if (semantic_view / "manifest.json").is_file():
+            dataset_dir = semantic_view
     dataset_manifest_path = (
         (dataset_dir / "manifest.json").resolve()
         if dataset_dir is not None
@@ -95,13 +100,28 @@ def evaluate_run(
         current_dataset_hash,
         allow_dataset_mismatch,
     )
-    if mismatch_warning:
-        warnings.warn(mismatch_warning, RuntimeWarning, stacklevel=2)
-    dataset_manifest = json.loads(dataset_manifest_path.read_text(encoding="utf-8"))
-    task = str(run_manifest["task"])
     weights = Path(run_manifest["artifacts"]["best"])
     if sha256_file(weights) != run_manifest["artifacts"]["best_sha256"]:
         raise RuntimeError("Best weights hash does not match the training run manifest")
+    if task == "binary_semantic_segmentation":
+        from config import TRACKING_CONFIG
+        from string_segmentation.evaluate_semantic import evaluate
+
+        parameters = run_manifest["parameters"]
+        return evaluate(
+            weights,
+            dataset_manifest_path.parent,
+            split,
+            device,
+            allow_dataset_mismatch=allow_dataset_mismatch,
+            output_dir=run_dir,
+            max_components=int(parameters.get("max_components", TRACKING_CONFIG.string_max_components)),
+            inference_scale=float(parameters.get("validation_inference_scale", TRACKING_CONFIG.string_inference_scale)),
+            workers=workers,
+        )
+    if mismatch_warning:
+        warnings.warn(mismatch_warning, RuntimeWarning, stacklevel=2)
+    dataset_manifest = json.loads(dataset_manifest_path.read_text(encoding="utf-8"))
     from ultralytics import YOLO
 
     parameters = run_manifest["parameters"]
@@ -196,7 +216,11 @@ def main() -> int:
         args.allow_dataset_mismatch,
         args.split,
     )
-    print(json.dumps({"task": result["task"], "sample_count": result["sample_count"], "metrics": result["metrics"]}, ensure_ascii=False, indent=2))
+    summary = {"task": result["task"], "sample_count": result["sample_count"], "metrics": result["metrics"]}
+    is_semantic = result["task"] == "binary_semantic_segmentation"
+    if is_semantic:
+        summary["metrics_path"] = result["metrics_path"]
+    print(json.dumps(summary, ensure_ascii=is_semantic, indent=2))
     return 0
 
 

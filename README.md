@@ -88,7 +88,6 @@ MobileNetV3-FPN 继续训练 4 轮，训练尺寸为 960×544，验证和推理�
 ```powershell
 gh release download string-20261114 --repo EvannZhongg/YoYo-Model --pattern best.pt --dir runs/experiments/semantic_resolution_960x544_s20261114/weights
 gh release download string-20261114 --repo EvannZhongg/YoYo-Model --pattern run_manifest.json --dir runs/experiments/semantic_resolution_960x544_s20261114
-gh release download string-20261114 --repo EvannZhongg/YoYo-Model --pattern test_semantic_metrics.json --dir runs/experiments/semantic_resolution_960x544_s20261114
 ```
 
 ROI 方向模型使用（默认四分类画面朝向视图）：
@@ -119,6 +118,12 @@ Gradio 的训练页签按所选路径调用对应入口，评估器根据 run ma
 ```
 
 评估器会校验数据 manifest 和 best weights 的 SHA-256，然后在来源隔离的 test split 上运行。
+
+绳线静态评估和训练选优从统一数据集的 `canonical/labels` 读取原图人工折线。预测掩码解码为折线后，两侧沿线每隔
+2 个原图像素采样，汇总 8 像素容差下的命中点数计算 Centerline F1@8。漏检计入召回，
+审核通过的无绳帧中检出的线段计入精度。只有掩码的正例纳入 Presence 和像素指标。
+Presence 按标注可见性和解码后是否存在线段统计，Pixel Dice 用于掩码诊断。
+静态结果写入 `<split>_semantic_metrics_v2.json`。连续集晋升仍使用独立的追踪回放。
 
 当前已固化的训练版本、独立测试指标和权重哈希见 [`reports/training.md`](reports/training.md)。
 

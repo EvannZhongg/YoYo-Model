@@ -102,7 +102,7 @@ def workbench_evaluate_v2v3(run_dir: str, device: str) -> str:
     evaluator = {
         "detection": "yoyo_detection.evaluate",
         "orientation": "yoyo_orientation.evaluate",
-        "binary_semantic_segmentation": "string_tracking.evaluate",
+        "binary_semantic_segmentation": "cli.training.evaluate",
     }.get(task)
     if evaluator is None:
         return f"Refused: unsupported run task: {task}"

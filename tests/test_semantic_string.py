@@ -11,6 +11,7 @@ import torch
 from string_segmentation.evaluate_semantic import _artifact_suffix, _check_dataset_manifest, _read_image
 from string_segmentation.evaluate_consecutive import _group_artifact_stem
 from string_segmentation.semantic_metrics import (
+    CENTERLINE_METRIC,
     balanced_validation_key,
     metrics_at_threshold,
     validation_is_better,
@@ -25,6 +26,7 @@ from string_segmentation.semantic_model import (
     build_string_model,
     focal_dice_loss,
     letterbox,
+    letterbox_metadata,
     load_checkpoint,
     normalize_image,
     normalize_image_for_inference,
@@ -271,15 +273,46 @@ class SemanticStringTests(unittest.TestCase):
                 "probability": target.astype(np.float32),
                 "target": target,
                 "image_path": "synthetic.jpg",
-                "source_shape": (32, 48),
+                "meta": letterbox_metadata(48, 32, 48, 32),
+                "target_present": True,
+                "target_polylines": [[[4, 8], [42, 24]]],
             }],
             threshold=0.5,
             tolerance_px=3,
             min_component_pixels=1,
         )
-        self.assertEqual(metrics["centerline"]["metric"], "pooled_centerline_f1_at_8_source_px")
+        self.assertEqual(metrics["centerline"]["metric"], CENTERLINE_METRIC)
         self.assertEqual(metrics["centerline"]["f1"], 1.0)
         self.assertEqual(metrics["max_components"], TRACKING_CONFIG.string_max_components)
+
+    def test_geometry_retains_annotated_segments_and_counts_negative_predictions(self):
+        mask = np.zeros((40, 48), dtype=np.uint8)
+        mask[10:13, 8:40] = 1
+        sample = {
+            "probability": mask.astype(np.float32),
+            "target": mask,
+            "image_path": "positive.jpg",
+            "meta": letterbox_metadata(48, 40, 48, 40),
+            "target_present": True,
+            "target_polylines": [[[8, 11], [39, 11]], [[8, 30], [10, 30]]],
+        }
+        metrics = metrics_at_threshold([sample], threshold=0.5)
+        self.assertEqual(metrics["pixel"]["dice"], 1.0)
+        self.assertLess(metrics["centerline"]["recall"], 1.0)
+        negative = {
+            **sample,
+            "target": np.zeros_like(mask),
+            "image_path": "negative.jpg",
+            "target_present": False,
+            "target_polylines": [],
+        }
+        mask_only = {**sample, "image_path": "mask_only.jpg", "target_polylines": None}
+        combined = metrics_at_threshold([sample, negative, mask_only], threshold=0.5)
+        self.assertEqual(combined["centerline"]["target_samples"], metrics["centerline"]["target_samples"])
+        self.assertEqual(combined["centerline"]["precision"], 0.5)
+        self.assertEqual(combined["centerline"]["excluded_mask_only_images"], 1)
+        self.assertEqual(combined["image_presence"]["fp"], 1)
+        self.assertEqual(combined["image_presence"]["tp"], 2)
 
     def test_validation_selection_prefers_centerline_over_mask_f1(self):
         lower_mask_f1 = {
@@ -385,7 +418,14 @@ class SemanticStringTests(unittest.TestCase):
         target = np.zeros((32, 48), dtype=np.uint8)
         target[10:14, 8:40] = 1
         metrics = metrics_at_threshold(
-            [{"probability": target.astype(np.float32), "target": target, "image_path": "sample.jpg"}],
+            [{
+                "probability": target.astype(np.float32),
+                "target": target,
+                "image_path": "sample.jpg",
+                "meta": letterbox_metadata(48, 32, 48, 32),
+                "target_present": True,
+                "target_polylines": [[[8, 11], [39, 11]]],
+            }],
             threshold=0.5,
             min_component_pixels=1,
         )
