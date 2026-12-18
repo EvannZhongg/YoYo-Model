@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from helpers import make_consecutive_dataset
+from workbench.dataset_annotation import set_annotation_sample_reviewed
 from workbench.temporal_annotation import (
     temporal_annotation_component_kwargs,
     list_temporal_annotation_datasets,
@@ -84,11 +85,29 @@ class TemporalAnnotationWorkbenchTests(unittest.TestCase):
                     str(dataset), "video-a--run-10-13", [keys[0], keys[2], keys[3]]
                 )
                 self.assertEqual(selected["groups"][0]["selected_frame_indices"], [10, 12, 13])
+                for key in (keys[0], keys[2], keys[3]):
+                    set_annotation_sample_reviewed(str(dataset), key, "tester", True)
                 reviewed = set_temporal_group_reviewed(
                     str(dataset), "video-a--run-10-13", "tester", True
                 )
-            self.assertEqual(reviewed["groups"][0]["review_progress"], 0.0)
+            self.assertEqual(reviewed["groups"][0]["review_progress"], 0.75)
+            self.assertEqual(reviewed["groups"][0]["selected_sample_keys"], [keys[0], keys[2], keys[3]])
             self.assertEqual(reviewed["temporal_reviewed_group_count"], 1)
+
+    def test_group_confirmation_requires_three_reviewed_frames(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset, keys = make_consecutive_dataset(root)
+            mark_temporal(dataset)
+            with (
+                patch("workbench.dataset_annotation.DATASETS_DIR", root),
+                patch("workbench.dataset_annotation.REVIEW_MAP_PATH", root / "review.json"),
+            ):
+                set_temporal_group_selection(
+                    str(dataset), "video-a--run-10-13", [keys[0], keys[1], keys[2]]
+                )
+                with self.assertRaisesRegex(ValueError, "人工核验"):
+                    set_temporal_group_reviewed(str(dataset), "video-a--run-10-13", "tester", True)
 
     def test_aggregate_temporal_dataset_accepts_non_contiguous_groups(self):
         with TemporaryDirectory() as directory:
@@ -116,8 +135,6 @@ class TemporalAnnotationWorkbenchTests(unittest.TestCase):
                 patch("workbench.dataset_annotation.REVIEW_MAP_PATH", review),
             ):
                 for key in keys:
-                    from workbench.dataset_annotation import set_annotation_sample_reviewed
-
                     set_annotation_sample_reviewed(str(dataset), key, "tester", True)
                 result = set_temporal_group_reviewed(str(dataset), "video-a--run-10-13", "tester", True)
             self.assertEqual(result["groups"][0]["selected_frame_count"], len(keys))

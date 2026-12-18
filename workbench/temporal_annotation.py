@@ -240,10 +240,6 @@ def set_temporal_group_reviewed(
             for frame in group["frames"]
             if str(frame["sample_key"]) in reviewed_keys
         ]
-        # Compatibility for datasets created by older clients that explicitly
-        # persisted a selection before frame-review metadata was introduced.
-        if len(selected_keys) < MIN_SELECTED_FRAMES and not reviews and len(entry.get("selected_sample_keys") or []) >= MIN_SELECTED_FRAMES:
-            selected_keys = [str(value) for value in entry["selected_sample_keys"]]
         if len(selected_keys) < MIN_SELECTED_FRAMES:
             raise ValueError(f"本组至少需要 {MIN_SELECTED_FRAMES} 张人工核验完成的帧后才能确认")
         entry["selected_sample_keys"] = selected_keys
