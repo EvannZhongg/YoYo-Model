@@ -555,7 +555,10 @@ def normalize_candidate(base: dict[str, Any], candidate: dict[str, Any]) -> dict
         if points:
             masks.append(points)
     result["string_mask_polygons_pixel"] = masks or None
-    result["string_path"] = normalize_path(candidate.get("string_path"), width, height)
+    path = candidate.get("string_path")
+    if path is None and strokes and result["string_visibility"] in {"visible", "partial"}:
+        path = observed_path_from_strokes(strokes)
+    result["string_path"] = normalize_path(path, width, height)
     division = str(candidate.get("yoyo_division", result.get("yoyo_division", "1A"))).upper()
     result["yoyo_division"] = division if division in YOYO_DIVISIONS else "1A"
     scene = str(candidate.get("scene_label", result.get("scene_label", "unknown"))).lower()
@@ -571,8 +574,11 @@ def normalize_candidate(base: dict[str, Any], candidate: dict[str, Any]) -> dict
         result["string_polyline_pixel"] = None
         result["string_polyline_2d"] = None
         result["string_mask_polygons_pixel"] = None
+        result["string_path"] = normalize_path(None, width, height)
         if "string_not_visible" not in result["bad_case"]:
             result["bad_case"].append("string_not_visible")
+    elif "string_not_visible" in result["bad_case"]:
+        result["bad_case"].remove("string_not_visible")
     return result
 
 
@@ -708,7 +714,7 @@ def apply_candidate(
     before_digest = content_digest(before)
     after = normalize_candidate(before, candidate)
     quality = copy.deepcopy(before.get("quality") or {})
-    quality.setdefault("min_model_approvals", 2)
+    quality.setdefault("min_model_approvals", 1)
     quality.setdefault("history", [])
     quality.setdefault("reviews", [])
     quality["revision"] = int(quality.get("revision", 0)) + 1
@@ -773,7 +779,7 @@ def build_candidate_from_patch(base: dict[str, Any], patch: dict[str, Any]) -> d
         set_candidate.pop("coordinate_frame", None)
         candidate = merge_dict_recursive(candidate, set_candidate)
 
-    strokes_changed = False
+    strokes_changed = "string_polylines_pixel" in set_patch
     strokes = copy.deepcopy(candidate.get("string_polylines_pixel") or [])
     for op_index, op in enumerate(patch.get("stroke_ops") or []):
         if not isinstance(op, dict):
@@ -824,19 +830,9 @@ def build_candidate_from_patch(base: dict[str, Any], patch: dict[str, Any]) -> d
         strokes_changed = True
 
     if strokes_changed:
-        candidate["string_polylines_pixel"] = strokes or None
-        candidate["string_polylines_2d"] = [
-            [pixel_to_normalized(item, width, height) for item in stroke] for stroke in strokes
-        ] or None
-        candidate["string_polyline_pixel"] = strokes[0] if strokes else None
-        candidate["string_polyline_2d"] = candidate["string_polylines_2d"][0] if strokes else None
-        if patch.get("rebuild_string_path", True):
-            candidate["string_path"] = observed_path_from_strokes(
-                strokes,
-                yoyo_bbox=(candidate.get("active_yoyo") or {}).get("bbox_pixel"),
-                image_size=(width, height),
-            )
-
+        candidate["string_polylines_pixel"] = strokes
+        if patch.get("rebuild_string_path", "string_path" not in set_patch):
+            candidate.pop("string_path", None)
     return candidate
 
 
@@ -1121,10 +1117,21 @@ def current_approvals(label: dict[str, Any]) -> list[dict[str, Any]]:
     return [review for review in latest.values() if review.get("decision") == "approve"]
 
 
+def approval_errors(approvals: list[dict[str, Any]], minimum: int) -> list[str]:
+    if len(approvals) < minimum:
+        return [f"approved label has {len(approvals)} current approvals; requires {minimum}"]
+    roles = {review.get("role") for review in approvals}
+    if REQUIRED_APPROVAL_ROLES.issubset(roles) or (minimum == 1 and "final-verifier" in roles):
+        return []
+    return ["approval requires a full review of geometry and semantics"]
+
+
 def approval_semantic_errors(label: dict[str, Any]) -> list[str]:
     scene = str(label.get("scene_label", "unknown"))
     orientation = str((label.get("active_yoyo") or {}).get("trick_orientation", "unknown"))
     errors = []
+    if label.get("string_visibility") == "uncertain":
+        errors.append("approved label cannot have uncertain visibility")
     if scene == "trick" and orientation not in {"normal", "horizontal"}:
         errors.append("scene_label=trick requires trick_orientation=normal or horizontal before approval")
     if scene == "non_trick" and orientation != "not_applicable":
@@ -1136,6 +1143,10 @@ def resolve_source_image(label: dict[str, Any], label_path: Path | None = None) 
     source = Path(str(label.get("source_image", "")))
     if source.is_absolute() or label_path is None:
         return source
+    if source.parts[:1] == ("images",):
+        for parent in label_path.resolve().parents:
+            if parent.name == "labels":
+                return (parent.parent / source).resolve()
     return (label_path.resolve().parent / source).resolve()
 
 
@@ -1359,19 +1370,10 @@ def validate_label(
     if visibility in {"visible", "partial"} and observed_edge_count == 0:
         errors.append("visible string_path requires at least one current-frame observed edge")
 
-    if check_reviews:
-        quality = label.get("quality") or {}
-        minimum = max(1, int(quality.get("min_model_approvals", 2)))
-        approvals = current_approvals(label)
-        if label.get("string_review_status") in ACCEPTED_REVIEW:
-            errors.extend(approval_semantic_errors(label))
-            if visibility == "uncertain":
-                errors.append("approved label cannot have uncertain visibility")
-            if len(approvals) < minimum:
-                errors.append(f"approved label has {len(approvals)} current approvals; requires {minimum}")
-            roles = {str(review.get("role")) for review in approvals}
-            if minimum >= 2 and not REQUIRED_APPROVAL_ROLES.issubset(roles):
-                errors.append("approved label requires geometry-critic and semantic-critic approvals")
+    if check_reviews and label.get("string_review_status") in ACCEPTED_REVIEW:
+        minimum = max(1, int((label.get("quality") or {}).get("min_model_approvals", 1)))
+        errors.extend(approval_semantic_errors(label))
+        errors.extend(approval_errors(current_approvals(label), minimum))
     return {"errors": sorted(set(errors)), "warnings": sorted(set(warnings))}
 
 
@@ -1386,7 +1388,12 @@ def command_review(args: argparse.Namespace) -> int:
     quality = label.setdefault("quality", {})
     quality.setdefault("history", [])
     quality.setdefault("reviews", [])
-    quality.setdefault("min_model_approvals", 2)
+    quality.setdefault("min_model_approvals", 1)
+    scope = ["active_yoyo"]
+    if args.role in {"geometry-critic", "final-verifier"}:
+        scope.extend(["visible_geometry", "yoyo_bbox", "pixel_alignment", "gaps", "backup_yoyos"])
+    if args.role != "geometry-critic":
+        scope.extend(["topology", "anchors", "scene_label"])
     review = {
         "created_at_utc": utc_now(),
         "reviewer": args.reviewer,
@@ -1394,19 +1401,13 @@ def command_review(args: argparse.Namespace) -> int:
         "model": args.model or None,
         "decision": args.decision,
         "content_sha256": content_digest(label),
-        "review_scope": (
-            ["visible_geometry", "pixel_alignment", "gaps", "active_yoyo", "backup_yoyos"]
-            if args.role == "geometry-critic"
-            else ["active_yoyo", "topology", "anchors", "scene_label"]
-        ),
+        "review_scope": scope,
     }
     quality["reviews"].append(review)
     if args.decision == "approve":
         approvals = current_approvals(label)
-        required = max(1, int(quality.get("min_model_approvals", 2)))
-        distinct_roles = {str(item.get("role")) for item in approvals}
-        roles_ready = required == 1 or REQUIRED_APPROVAL_ROLES.issubset(distinct_roles)
-        if len(approvals) >= required and roles_ready:
+        required = max(1, int(quality["min_model_approvals"]))
+        if not approval_errors(approvals, required):
             label["string_review_status"] = "approved"
             label["reviewed_at_utc"] = utc_now()
             label["reviewer"] = ",".join(sorted({str(item.get("reviewer")) for item in approvals}))
@@ -1616,156 +1617,6 @@ def command_render(args: argparse.Namespace) -> int:
     return 0
 
 
-def image_gray_array(path: Path) -> Any:
-    import numpy as np
-
-    with Image.open(path) as opened:
-        return np.asarray(opened.convert("L"), dtype=np.float32)
-
-
-def match_point(
-    previous_gray: Any,
-    current_gray: Any,
-    value: list[float],
-    search_radius: int,
-    patch_radius: int,
-) -> tuple[list[float] | None, float | None]:
-    import numpy as np
-
-    height, width = previous_gray.shape
-    x = int(round(value[0]))
-    y = int(round(value[1]))
-    if x - patch_radius < 0 or y - patch_radius < 0 or x + patch_radius >= width or y + patch_radius >= height:
-        return None, None
-    template = previous_gray[y - patch_radius : y + patch_radius + 1, x - patch_radius : x + patch_radius + 1]
-    best: tuple[float, int, int] | None = None
-    for dy in range(-search_radius, search_radius + 1):
-        cy = y + dy
-        if cy - patch_radius < 0 or cy + patch_radius >= height:
-            continue
-        for dx in range(-search_radius, search_radius + 1):
-            cx = x + dx
-            if cx - patch_radius < 0 or cx + patch_radius >= width:
-                continue
-            patch = current_gray[cy - patch_radius : cy + patch_radius + 1, cx - patch_radius : cx + patch_radius + 1]
-            score = float(np.mean((template - patch) ** 2))
-            if best is None or score < best[0]:
-                best = (score, cx, cy)
-    if best is None:
-        return None, None
-    score, cx, cy = best
-    return [round(float(cx), 3), round(float(cy), 3)], round(score, 4)
-
-
-def flow_points(previous_gray: Any, current_gray: Any, points: list[list[float]], max_error: float) -> tuple[list[list[float] | None], list[float | None]]:
-    if not points:
-        return [], []
-    result: list[list[float] | None] = []
-    errors: list[float | None] = []
-    search_radius = max(8, int(math.ceil(max_error * 4)))
-    patch_radius = 5
-    for value in points:
-        forward, score = match_point(previous_gray, current_gray, value, search_radius, patch_radius)
-        if forward is None:
-            result.append(None)
-            errors.append(None)
-            continue
-        backward, _ = match_point(current_gray, previous_gray, forward, search_radius, patch_radius)
-        if backward is None or distance(backward, value) > max_error:
-            result.append(None)
-            errors.append(None)
-            continue
-        result.append(forward)
-        errors.append(score)
-    return result, errors
-
-
-def command_propagate(args: argparse.Namespace) -> int:
-    previous_path = Path(args.previous_label).resolve()
-    target_path = Path(args.target_label).resolve()
-    previous = read_json(previous_path)
-    target = read_json(target_path)
-    if previous.get("image_size") != target.get("image_size"):
-        raise ValueError("temporal propagation requires frames with identical dimensions")
-    previous_gray = image_gray_array(resolve_source_image(previous, previous_path))
-    current_gray = image_gray_array(resolve_source_image(target, target_path))
-    candidate = copy.deepcopy(previous)
-    candidate["source_image"] = target["source_image"]
-    # Masks cannot be transported by sparse point matching. Keep only geometry that
-    # this command explicitly tracks and require a new current-frame mask review.
-    candidate["string_mask_polygons_pixel"] = None
-    all_errors: list[float] = []
-    attempted_measurements = 0
-    propagated_strokes = []
-    for stroke in previous.get("string_polylines_pixel") or []:
-        tracked, errors = flow_points(previous_gray, current_gray, stroke, args.max_error)
-        attempted_measurements += len(tracked)
-        all_errors.extend(item for item in errors if item is not None)
-        chunk: list[list[float]] = []
-        for item in tracked + [None]:
-            if item is not None:
-                chunk.append(item)
-            else:
-                if len(chunk) >= 2:
-                    propagated_strokes.append(chunk)
-                chunk = []
-    candidate["string_polylines_pixel"] = propagated_strokes or None
-    if not propagated_strokes and previous.get("string_visibility") in {"visible", "partial"}:
-        candidate["string_polyline_pixel"] = None
-        candidate["string_polylines_2d"] = None
-        candidate["string_polyline_2d"] = None
-        candidate["string_visibility"] = "uncertain"
-        candidate["bad_case"] = sorted(set((candidate.get("bad_case") or []) + ["temporal_propagation_failed"]))
-    elif propagated_strokes and previous.get("string_visibility") == "visible":
-        candidate["string_visibility"] = "partial"
-    for record in [(candidate.get("active_yoyo") or {}), *(candidate.get("backup_yoyos") or [])]:
-        raw_bbox = record.get("bbox_pixel") if isinstance(record, dict) else None
-        if not raw_bbox:
-            continue
-        corners = [raw_bbox[:2], raw_bbox[2:]]
-        tracked_box, box_errors = flow_points(previous_gray, current_gray, corners, args.max_error)
-        attempted_measurements += len(tracked_box)
-        all_errors.extend(item for item in box_errors if item is not None)
-        record["bbox_pixel"] = tracked_box[0] + tracked_box[1] if all(item is not None for item in tracked_box) else None
-    propagated_path = copy.deepcopy(previous.get("string_path") or {})
-    for path_item in propagated_path.get("paths") or []:
-        tracked, errors = flow_points(previous_gray, current_gray, path_item.get("points_pixel") or [], args.max_error)
-        attempted_measurements += len(tracked)
-        all_errors.extend(item for item in errors if item is not None)
-        old_points = path_item.get("points_pixel") or []
-        path_item["points_pixel"] = [tracked[index] if tracked[index] is not None else old_points[index] for index in range(len(old_points))]
-        for edge in path_item.get("edges") or []:
-            start, end = int(edge.get("from", -1)), int(edge.get("to", -1))
-            endpoints_tracked = (
-                0 <= start < len(tracked)
-                and 0 <= end < len(tracked)
-                and tracked[start] is not None
-                and tracked[end] is not None
-            )
-            if edge.get("evidence") != "inferred" and endpoints_tracked:
-                edge["evidence"] = "temporal"
-                edge["confidence"] = round(min(0.85, float(edge.get("confidence", 0.0)) * 0.9), 4)
-            elif not endpoints_tracked:
-                edge["evidence"] = "inferred"
-                edge["confidence"] = round(min(0.25, float(edge.get("confidence", 0.0)) * 0.5), 4)
-    candidate["string_path"] = propagated_path
-    candidate["temporal_seed"] = {
-        "method": "local_gray_patch_forward_backward",
-        "source_label": str(previous_path),
-        "source_content_sha256": content_digest(previous),
-        "mean_forward_backward_error": round(sum(all_errors) / len(all_errors), 4) if all_errors else None,
-        "tracked_measurement_count": len(all_errors),
-        "attempted_measurement_count": attempted_measurements,
-        "tracked_fraction": round(len(all_errors) / attempted_measurements, 4) if attempted_measurements else 0.0,
-        "requires_current_frame_model_review": True,
-    }
-    result = apply_candidate(target_path, candidate, args.actor, "temporal-propagator", args.model, args.message)
-    result["temporal_seed"] = candidate["temporal_seed"]
-    write_json(target_path, result)
-    print(json.dumps({"target_label": str(target_path), "temporal_seed": candidate["temporal_seed"], "stroke_count": len(propagated_strokes)}, ensure_ascii=False, indent=2))
-    return 0
-
-
 def audit_collection(
     root: Path,
     check_image: bool = True,
@@ -1941,16 +1792,14 @@ def command_export(args: argparse.Namespace) -> int:
         reasons = list(record_by_path.get(str(path), {}).get("errors") or [])
         if label.get("string_review_status") not in ACCEPTED_REVIEW:
             reasons.append(f"string_review_status={label.get('string_review_status')}")
-        approvals = current_approvals(label)
-        required = args.min_approvals if args.min_approvals is not None else int((label.get("quality") or {}).get("min_model_approvals", 2))
-        if len(approvals) < required:
-            reasons.append(f"current_approvals={len(approvals)} requires={required}")
+        if args.min_approvals is not None:
+            reasons.extend(approval_errors(current_approvals(label), args.min_approvals))
         if reasons:
             excluded.append({"label": str(path), "reasons": sorted(set(reasons))})
             continue
         group = clean_id(str(label.get("source_group") or "images"))
         target = output / "labels" / group / path.name
-        image_source = Path(str(label["source_image"]))
+        image_source = resolve_source_image(label, path)
         image_target = output / "images" / group / image_source.name
         visualization_target = output / "visualizations" / group / f"{path.stem}_overlay.jpg"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2087,105 +1936,6 @@ def command_refresh_visualizations(args: argparse.Namespace) -> int:
     return 0
 
 
-def cleanup_project(root: Path, confirm: bool = False) -> dict[str, Any]:
-    keep_files = {
-        "project.json",
-        "sampling_manifest.json",
-        "audit.json",
-        "manifest.json",
-        "anchor_contact_sheet.jpg",
-    }
-    temporary_file_suffixes = (
-        "_grid.jpg",
-        "_overlay.jpg",
-        "_detail.jpg",
-        "_render.json",
-    )
-    temporary_dir_names = {
-        "review",
-        "reviews",
-        "review_work",
-        "render",
-        "renders",
-        "tmp",
-        "temp",
-        "acceptance",
-        "acceptance_out",
-        "self_test",
-        "self-test",
-        "__pycache__",
-    }
-    removed_files = []
-    removed_dirs = []
-    candidates: list[Path] = []
-    for path in sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
-        name = path.name
-        rel = path.relative_to(root)
-        parts = {part.lower() for part in rel.parts}
-        if path.is_file():
-            if name in keep_files:
-                continue
-            lower_name = name.lower()
-            is_final_tree = bool(parts & {"images", "labels", "visualizations"})
-            if is_final_tree:
-                continue
-            if (
-                lower_name.endswith(temporary_file_suffixes)
-                or lower_name.endswith((".tmp", ".bak", ".pyc"))
-                or (lower_name.endswith(".json") and any(token in lower_name for token in ("candidate", "patch")))
-                or "review" in parts
-                or "acceptance" in parts
-                or "self_test" in parts
-                or "self-test" in parts
-                or "tmp" in parts
-                or "temp" in parts
-            ):
-                candidates.append(path)
-        elif path.is_dir() and name.lower() in temporary_dir_names:
-            candidates.append(path)
-
-    unique_candidates = []
-    seen: set[Path] = set()
-    for path in candidates:
-        resolved = path.resolve()
-        if resolved not in seen and root.resolve() in resolved.parents:
-            unique_candidates.append(path)
-            seen.add(resolved)
-
-    if confirm:
-        for path in unique_candidates:
-            if not path.exists():
-                continue
-            if path.is_dir():
-                shutil.rmtree(path)
-                removed_dirs.append(str(path))
-            else:
-                path.unlink()
-                removed_files.append(str(path))
-    return {
-        "root": str(root),
-        "dry_run": not confirm,
-        "candidate_count": len(unique_candidates),
-        "candidates": [str(item) for item in unique_candidates],
-        "removed_files": removed_files,
-        "removed_dirs": removed_dirs,
-    }
-
-
-def command_cleanup(args: argparse.Namespace) -> int:
-    root = Path(args.project).resolve()
-    if not root.exists() or not root.is_dir():
-        raise ValueError(f"project directory does not exist: {root}")
-    if args.require_audit_ok:
-        audit_path = Path(args.audit).resolve() if args.audit else root / "audit.json"
-        audit = read_json(audit_path)
-        if not audit.get("ok"):
-            raise ValueError(f"refusing cleanup because audit is not ok: {audit_path}")
-    report = cleanup_project(root, confirm=args.confirm)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2201,7 +1951,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="agent_video_sampling_v1 manifest; auto-detected beside the images directory",
     )
-    init.add_argument("--min-approvals", type=int, default=2)
+    init.add_argument("--min-approvals", type=int, default=1)
     init.add_argument("--force", action="store_true")
     init.set_defaults(func=command_init)
 
@@ -2241,20 +1991,11 @@ def build_parser() -> argparse.ArgumentParser:
     render.add_argument("--max-side", type=int, default=1800)
     render.set_defaults(func=command_render)
 
-    propagate = subparsers.add_parser("propagate", help="Seed a consecutive frame using forward/backward local patch matching.")
-    propagate.add_argument("--previous-label", required=True)
-    propagate.add_argument("--target-label", required=True)
-    propagate.add_argument("--actor", default="model-temporal-propagator")
-    propagate.add_argument("--model", default="")
-    propagate.add_argument("--message", default="temporal seed from previous reviewed frame")
-    propagate.add_argument("--max-error", type=float, default=2.5)
-    propagate.set_defaults(func=command_propagate)
-
     review = subparsers.add_parser("review", help="Record a digest-bound model review decision.")
     review.add_argument("--label", required=True)
     review.add_argument("--decision", choices=("approve", "request_changes", "reject", "unresolved"), required=True)
     review.add_argument("--reviewer", required=True)
-    review.add_argument("--role", choices=("geometry-critic", "semantic-critic", "temporal-verifier", "final-verifier"), required=True)
+    review.add_argument("--role", choices=("geometry-critic", "semantic-critic", "temporal-verifier", "final-verifier"), default="final-verifier")
     review.add_argument("--model", default="")
     review.set_defaults(func=command_review)
 
@@ -2299,12 +2040,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     refresh.set_defaults(func=command_refresh_visualizations)
 
-    cleanup = subparsers.add_parser("cleanup", help="Remove review, test, and temporary files unrelated to final data.")
-    cleanup.add_argument("--project", required=True)
-    cleanup.add_argument("--audit", default="")
-    cleanup.add_argument("--require-audit-ok", action="store_true")
-    cleanup.add_argument("--confirm", action="store_true", help="Actually delete candidates; omit for a dry run.")
-    cleanup.set_defaults(func=command_cleanup)
     return parser
 
 

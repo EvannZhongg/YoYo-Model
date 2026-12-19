@@ -132,17 +132,29 @@ def main() -> int:
         initialized = json.loads(label.read_text(encoding="utf-8"))
         assert "hands_pixel" not in initialized
         assert "hands_2d" not in initialized
+        canonical = root / "labels" / "video-a" / label.name
+        canonical.parent.mkdir(parents=True)
+        canonical.write_text(json.dumps({**initialized, "source_image": "images/video-a/frame_0001.png"}), encoding="utf-8")
+        run("render", "--label", str(canonical), "--output", str(root / "preview"))
+        assert (root / "preview" / "frame_0001_overlay.jpg").is_file()
+        assert initialized["quality"]["min_model_approvals"] == 1
+        ambiguous = run("review", "--label", str(label), "--decision", "approve", "--reviewer", "test", expected=2)
+        assert "uncertain visibility" in ambiguous.stderr
         candidate = root / "candidate.json"
         candidate.write_text(
             json.dumps(
                 {
-                    "visibility": "visible",
-                    "yoyo_bbox_pixel": [300, 245, 340, 285],
+                    "active_yoyo": {
+                        "visibility": "visible",
+                        "bbox_pixel": [300, 245, 340, 285],
+                        "bbox_review_status": "reviewed",
+                        "trick_orientation": "normal",
+                        "presentation_orientation": "frontal",
+                    },
                     "string_visibility": "visible",
                     "string_polylines_pixel": [[[140, 60], [210, 105], [260, 180], [320, 245]]],
                     "yoyo_division": "1A",
                     "scene_label": "trick",
-                    "trick_orientation": "normal",
                     "string_path": {
                         "topology": "open",
                         "reconstruction_status": "complete",
@@ -181,7 +193,7 @@ def main() -> int:
         )
         unknown_orientation = root / "unknown-orientation.json"
         unknown_orientation_payload = json.loads(candidate.read_text(encoding="utf-8"))
-        unknown_orientation_payload["trick_orientation"] = "unknown"
+        unknown_orientation_payload["active_yoyo"]["trick_orientation"] = "unknown"
         unknown_orientation.write_text(json.dumps(unknown_orientation_payload), encoding="utf-8")
         run("apply", "--label", str(label), "--candidate", str(unknown_orientation), "--actor", "orientation-gate-test")
         orientation_review = run(
@@ -210,24 +222,6 @@ def main() -> int:
                     "yoyo_division": "1A",
                     "scene_label": "trick",
                     "trick_orientation": "normal",
-                    "string_path": {
-                        "topology": "open",
-                        "reconstruction_status": "complete",
-                        "paths": [
-                            {
-                                "path_id": "scaled-visible-route-to-yoyo",
-                                "start_anchor": "unknown",
-                                "end_anchor": "yoyo",
-                                "points_pixel": [[70, 30], [105, 52.5], [130, 90], [160, 122.5]],
-                                "edges": [
-                                    {"from": 0, "to": 1, "evidence": "observed", "confidence": 0.98},
-                                    {"from": 1, "to": 2, "evidence": "observed", "confidence": 0.98},
-                                    {"from": 2, "to": 3, "evidence": "observed", "confidence": 0.96},
-                                ],
-                            }
-                        ],
-                        "unresolved_gaps": [],
-                    },
                 }
             ),
             encoding="utf-8",
@@ -236,6 +230,8 @@ def main() -> int:
         scaled_saved = json.loads(label.read_text(encoding="utf-8"))
         assert scaled_saved["string_polylines_pixel"][0][0] == [140.0, 60.0]
         assert scaled_saved["active_yoyo"]["bbox_pixel"] == [300.0, 245.0, 340.0, 285.0]
+        assert scaled_saved["string_path"]["paths"][0]["points_pixel"] == scaled_saved["string_polylines_pixel"][0]
+        assert len(scaled_saved["string_path"]["paths"][0]["edges"]) == 3
         patch = root / "point-patch.json"
         patch.write_text(
             json.dumps(
@@ -259,6 +255,11 @@ def main() -> int:
         )
         patched_saved = json.loads(label.read_text(encoding="utf-8"))
         assert patched_saved["string_polylines_pixel"][0][1] == [212.0, 106.0]
+        replacement = [[[140, 60], [210, 105]], [[260, 180], [320, 245]]]
+        patch.write_text(json.dumps({"set": {"string_polylines_pixel": replacement}}), encoding="utf-8")
+        run("apply-patch", "--label", str(label), "--patch", str(patch), "--actor", "patch-test")
+        paths = json.loads(label.read_text(encoding="utf-8"))["string_path"]["paths"]
+        assert [path["points_pixel"] for path in paths] == replacement
         run("apply", "--label", str(label), "--candidate", str(candidate), "--actor", "patch-reset")
         review_dir = root / "review"
         run("render", "--label", str(label), "--output", str(review_dir))
@@ -276,25 +277,12 @@ def main() -> int:
             "--decision",
             "approve",
             "--reviewer",
-            "geometry-model-pass",
-            "--role",
-            "geometry-critic",
-            "--model",
-            "self-test-model",
+            "visual-reviewer",
         )
-        run(
-            "review",
-            "--label",
-            str(label),
-            "--decision",
-            "approve",
-            "--reviewer",
-            "semantic-model-pass",
-            "--role",
-            "semantic-critic",
-            "--model",
-            "self-test-model",
-        )
+        approved = json.loads(label.read_text(encoding="utf-8"))
+        assert approved["review_status"] == "approved"
+        assert len(approved["quality"]["reviews"]) == 1
+        assert {"visible_geometry", "yoyo_bbox", "scene_label"} <= set(approved["quality"]["reviews"][0]["review_scope"])
         run("audit", "--labels", str(project / "labels"), "--require-approved", "--strict")
         run("render", "--label", str(label), "--output", str(review_dir))
         final_render = json.loads((review_dir / "frame_0001_render.json").read_text(encoding="utf-8"))
@@ -348,33 +336,7 @@ def main() -> int:
         saved = json.loads(label.read_text(encoding="utf-8"))
         assert saved["string_polylines_pixel"] is None
         assert saved["string_review_status"] == "auto_labeled_needs_review"
-        assert not [
-            review
-            for review in saved["quality"]["reviews"]
-            if review["content_sha256"]
-            == __import__("hashlib").sha256(
-                json.dumps(
-                    {key: saved.get(key) for key in (
-                        "image_sha256",
-                        "image_size",
-                        "source_group",
-                        "visibility",
-                        "yoyo_bbox_pixel",
-                        "string_visibility",
-                        "string_polylines_pixel",
-                        "string_mask_polygons_pixel",
-                        "yoyo_division",
-                        "scene_label",
-                        "trick_orientation",
-                        "string_path",
-                        "bad_case",
-                    )},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()
-        ]
+        run("audit", "--labels", str(project / "labels"), "--require-approved", "--strict", expected=1)
 
         missing_path = root / "missing_path.json"
         missing_path.write_text(
@@ -524,65 +486,6 @@ def main() -> int:
         )
         assert "support from mask geometry" in shortcut_review.stderr
 
-        # Verify that a consecutive frame is seeded, not approved, and that the
-        # reconstructed path carries temporal evidence after optical flow.
-        sequence = root / "sequence"
-        sequence.mkdir()
-        for frame_number, shift in ((1, 0), (2, 5)):
-            frame = Image.new("RGB", (640, 360), "white")
-            frame_draw = ImageDraw.Draw(frame)
-            frame_draw.ellipse((300 + shift, 245, 340 + shift, 285), fill="#DD2222", outline="black", width=2)
-            frame_draw.line(
-                [(140 + shift, 60), (210 + shift, 105), (260 + shift, 180), (320 + shift, 245)],
-                fill="black",
-                width=3,
-            )
-            frame.save(sequence / f"frame_{frame_number:04d}.png")
-        temporal_project = root / "temporal-project"
-        temporal_manifest = write_sampling_manifest(sequence, root / "temporal-sampling-manifest.json")
-        run(
-            "init",
-            "--images",
-            str(sequence),
-            "--output",
-            str(temporal_project),
-            "--sampling-manifest",
-            str(temporal_manifest),
-        )
-        previous_label = temporal_project / "labels" / "sequence" / "frame_0001.json"
-        target_label = temporal_project / "labels" / "sequence" / "frame_0002.json"
-        run(
-            "apply",
-            "--label",
-            str(previous_label),
-            "--candidate",
-            str(candidate),
-            "--actor",
-            "model-annotator",
-        )
-        run(
-            "propagate",
-            "--previous-label",
-            str(previous_label),
-            "--target-label",
-            str(target_label),
-            "--actor",
-            "temporal-self-test",
-            "--model",
-            "optical-flow-test",
-        )
-        propagated = json.loads(target_label.read_text(encoding="utf-8"))
-        assert propagated["string_review_status"] == "auto_labeled_needs_review"
-        assert propagated["temporal_seed"]["requires_current_frame_model_review"] is True
-        assert propagated["temporal_seed"]["tracked_fraction"] > 0.5
-        assert propagated["string_polylines_pixel"]
-        evidences = {
-            edge["evidence"]
-            for path_item in propagated["string_path"]["paths"]
-            for edge in path_item["edges"]
-        }
-        assert "temporal" in evidences
-
         video_root = root / "videos"
         video_root.mkdir()
         video_path = video_root / "synthetic.avi"
@@ -650,22 +553,6 @@ def main() -> int:
             expected=2,
         )
         assert "sampling record image hash does not match" in tampered_init.stderr
-        retained_audit = root / "final_label_audit.json"
-        retained_audit.write_text(json.dumps({"ok": True}), encoding="utf-8")
-        cleanup_preview = run("cleanup", "--project", str(root))
-        cleanup_report = json.loads(cleanup_preview.stdout)
-        assert cleanup_report["dry_run"] is True
-        assert any(item.endswith("candidate.json") for item in cleanup_report["candidates"])
-        assert any("review" in item for item in cleanup_report["candidates"])
-        assert str(retained_audit) not in cleanup_report["candidates"]
-        assert str(Path(exported_item["visualization"])) not in cleanup_report["candidates"]
-        run("cleanup", "--project", str(root), "--confirm")
-        assert not review_dir.exists()
-        assert not candidate.exists()
-        assert retained_audit.is_file()
-        assert Path(exported_item["image"]).is_file()
-        assert Path(exported_item["visualization"]).is_file()
-
     print("agent yoyo string annotation self-test passed")
     return 0
 

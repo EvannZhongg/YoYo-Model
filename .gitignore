@@ -63,8 +63,7 @@ credentials*.json
 /skills/*
 !/skills/rebuild-leakage-safe-dataset/
 !/skills/create-yoyo-blank-annotation-dataset/
-!/skills/yoyo-string-annotation-vlm-assisted/
-/skills/yoyo-string-annotation-vlm-assisted/.env
+!/skills/yoyo-string-annotation/
 /.workbuddy/
 /workbench_state/
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "悠悠球绳线标注"
+  short_description: "逐帧核对绳线中心线、回环、球框和朝向，修正并验证标注"
+  default_prompt: "使用 $yoyo-string-annotation 对照原图和已核验样本，复核并修正指定帧的绳线与悠悠球标注。"
