@@ -19,7 +19,7 @@ from typing import Any, Iterable
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 
-SCHEMA_VERSION = "agent_yoyo_string_annotation_v5"
+SCHEMA_VERSION = "agent_yoyo_string_annotation_v6"
 SAMPLING_SCHEMA_VERSION = "agent_video_sampling_v1"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 STRING_VISIBILITY = {"visible", "partial", "not_visible", "uncertain"}
@@ -49,10 +49,9 @@ ALLOWED_LABEL_FIELDS = {
     "schema_version", "created_at_utc", "updated_at_utc", "source_image",
     "source_image_original", "visualization", "image_sha256", "image_size",
     "source_video", "source_video_sha256", "source_group", "video_id",
-    "frame_index", "timestamp_s", "sequence_id", "sampling_role",
+    "frame_index", "timestamp_s", "sequence_id", "group_id", "sampling_role",
     "anchor_frame_index", "sampling_manifest_sha256", "active_yoyo", "backup_yoyos", "string_visibility",
-    "string_polylines_pixel", "string_polylines_2d", "string_polyline_pixel",
-    "string_polyline_2d", "string_mask_polygons_pixel", "yoyo_division",
+    "string_polylines_pixel", "string_mask_polygons_pixel", "yoyo_division",
     "scene_label", "string_path", "bad_case",
     "review_status", "string_review_status",
     "reviewed_at_utc", "reviewer", "quality", "workbench_edits",
@@ -69,8 +68,6 @@ CORE_FIELDS = (
     "string_mask_polygons_pixel",
     "yoyo_division",
     "scene_label",
-    "trick_orientation",
-    "presentation_orientation",
     "string_path",
     "bad_case",
 )
@@ -98,12 +95,6 @@ def normalize_yoyo_record(raw: Any, width: int, height: int, default_orientation
     if presentation not in allowed:
         presentation = default_presentation
     raw_box = bbox(raw.get("bbox_pixel"))
-    if raw_box is None:
-        normalized_box = bbox(raw.get("bbox_2d"))
-        if normalized_box:
-            left_top = normalized_to_pixel(normalized_box[:2], width, height)
-            right_bottom = normalized_to_pixel(normalized_box[2:], width, height)
-            raw_box = left_top + right_bottom
     if visibility == "not_visible":
         raw_box = None
     box = [round(item, 3) for item in raw_box] if raw_box else None
@@ -113,7 +104,6 @@ def normalize_yoyo_record(raw: Any, width: int, height: int, default_orientation
         "trick_orientation": orientation,
         "presentation_orientation": presentation,
         "bbox_pixel": box,
-        "bbox_2d": (pixel_to_normalized(box[:2], width, height) + pixel_to_normalized(box[2:], width, height)) if box else None,
         "bbox_review_status": str(raw.get("bbox_review_status") or "needs_review"),
     }
 
@@ -295,10 +285,6 @@ def normalized_to_pixel(value: list[float], width: int, height: int) -> list[flo
     return [value[0] / 999.0 * width, value[1] / 999.0 * height]
 
 
-def pixel_to_normalized(value: list[float], width: int, height: int) -> list[float]:
-    return [round(value[0] / width * 999.0, 3), round(value[1] / height * 999.0, 3)]
-
-
 def coordinate_transform(frame: Any, width: int, height: int):
     """Return a point transform from a declared candidate coordinate frame to original pixels."""
     if frame is None or frame == "":
@@ -387,8 +373,6 @@ def transform_candidate_coordinates(candidate: dict[str, Any], width: int, heigh
 
     if "string_polylines_pixel" in converted:
         converted["string_polylines_pixel"] = convert_polylines(converted.get("string_polylines_pixel"))
-    if "string_polyline_pixel" in converted:
-        converted["string_polyline_pixel"] = convert_points(converted.get("string_polyline_pixel"))
     if "string_mask_polygons_pixel" in converted:
         converted["string_mask_polygons_pixel"] = convert_polylines(converted.get("string_mask_polygons_pixel"))
     for key in ("active_yoyo", "backup_yoyos"):
@@ -412,10 +396,6 @@ def transform_candidate_coordinates(candidate: dict[str, Any], width: int, heigh
                 ]
             transformed.append(item)
         converted[key] = transformed[0] if key == "active_yoyo" and transformed else (transformed if key == "backup_yoyos" else None)
-    if "yoyo_bbox_pixel" in converted and bbox(converted.get("yoyo_bbox_pixel")):
-        raw_box = bbox(converted["yoyo_bbox_pixel"])
-        left_top, right_bottom = transform(raw_box[:2]), transform(raw_box[2:])
-        converted["yoyo_bbox_pixel"] = [round(min(left_top[0], right_bottom[0]), 3), round(min(left_top[1], right_bottom[1]), 3), round(max(left_top[0], right_bottom[0]), 3), round(max(left_top[1], right_bottom[1]), 3)]
     path_data = converted.get("string_path")
     if isinstance(path_data, dict):
         for path_item in path_data.get("paths") or []:
@@ -424,7 +404,7 @@ def transform_candidate_coordinates(candidate: dict[str, Any], width: int, heigh
     return converted
 
 
-def normalize_points(values: Any, width: int, height: int, normalized: bool = False) -> list[list[float]]:
+def normalize_points(values: Any, width: int, height: int) -> list[list[float]]:
     result: list[list[float]] = []
     if not isinstance(values, list):
         return result
@@ -432,34 +412,32 @@ def normalize_points(values: Any, width: int, height: int, normalized: bool = Fa
         parsed = point(raw)
         if parsed is None:
             continue
-        if normalized:
-            parsed = normalized_to_pixel(parsed, width, height)
         result.append([round(parsed[0], 3), round(parsed[1], 3)])
     return result
 
 
 def normalize_polylines(candidate: dict[str, Any], width: int, height: int) -> list[list[list[float]]]:
     raw = candidate.get("string_polylines_pixel")
-    normalized = False
-    if raw is None:
-        raw = candidate.get("string_polylines_2d")
-        normalized = raw is not None
-    if raw is None and candidate.get("string_polyline_pixel") is not None:
-        raw = [candidate["string_polyline_pixel"]]
-    if raw is None and candidate.get("string_polyline_2d") is not None:
-        raw = [candidate["string_polyline_2d"]]
-        normalized = True
     if not isinstance(raw, list):
         return []
     strokes = []
     for stroke in raw:
-        points = normalize_points(stroke, width, height, normalized)
+        points = normalize_points(stroke, width, height)
         if points:
             strokes.append(points)
     return strokes
 
 
-def normalize_path(raw: Any, width: int, height: int) -> dict[str, Any]:
+def path_points(path: dict, strokes: list) -> list:
+    if "line_index" in path:
+        index = path["line_index"]
+        if type(index) is not int or not 0 <= index < len(strokes):
+            raise ValueError("invalid path line_index")
+        return strokes[index]
+    return path.get("points_pixel", [])
+
+
+def normalize_path(raw: Any, width: int, height: int, strokes: list) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {
             "topology": "uncertain",
@@ -471,9 +449,11 @@ def normalize_path(raw: Any, width: int, height: int) -> dict[str, Any]:
     for index, raw_path in enumerate(raw.get("paths") or []):
         if not isinstance(raw_path, dict):
             continue
-        points_pixel = normalize_points(raw_path.get("points_pixel"), width, height)
-        if not points_pixel and raw_path.get("points_2d"):
-            points_pixel = normalize_points(raw_path.get("points_2d"), width, height, True)
+        points_pixel = normalize_points(path_points(raw_path, strokes), width, height)
+        if points_pixel in strokes:
+            geometry = {"line_index": strokes.index(points_pixel)}
+        else:
+            geometry = {"points_pixel": points_pixel}
         edges = []
         for edge_index, raw_edge in enumerate(raw_path.get("edges") or []):
             if not isinstance(raw_edge, dict):
@@ -493,8 +473,7 @@ def normalize_path(raw: Any, width: int, height: int) -> dict[str, Any]:
                 "path_id": str(raw_path.get("path_id") or f"path-{index + 1}"),
                 "start_anchor": str(raw_path.get("start_anchor") or "unknown"),
                 "end_anchor": str(raw_path.get("end_anchor") or "unknown"),
-                "points_pixel": points_pixel,
-                "points_2d": [pixel_to_normalized(item, width, height) for item in points_pixel],
+                **geometry,
                 "edges": edges,
             }
         )
@@ -519,21 +498,7 @@ def normalize_candidate(base: dict[str, Any], candidate: dict[str, Any]) -> dict
         result.pop(field, None)
     string_visibility = str(candidate.get("string_visibility", result.get("string_visibility", "uncertain"))).lower()
     result["string_visibility"] = string_visibility if string_visibility in STRING_VISIBILITY else "uncertain"
-    explicit_active = isinstance(candidate.get("active_yoyo"), dict)
-    active_source = candidate.get("active_yoyo", result.get("active_yoyo"))
-    if not isinstance(active_source, dict):
-        active_source = result.get("active_yoyo") or {}
-    # Candidate payloads are normalized into the canonical nested record.
-    # This also lets review tools submit only the active-yoyo fields.
-    legacy_map = {
-        "visibility": "visibility", "yoyo_not_visible_reason": "not_visible_reason",
-        "yoyo_bbox_pixel": "bbox_pixel", "yoyo_bbox_2d": "bbox_2d",
-        "trick_orientation": "trick_orientation", "presentation_orientation": "presentation_orientation",
-    }
-    active_source = copy.deepcopy(active_source)
-    for old_key, new_key in legacy_map.items():
-        if old_key in candidate and (not explicit_active or not active_source.get(new_key)):
-            active_source[new_key] = candidate[old_key]
+    active_source = candidate.get("active_yoyo", result["active_yoyo"])
     result["active_yoyo"] = normalize_yoyo_record(active_source, width, height, "normal")
     backup_source = candidate.get("backup_yoyos", result.get("backup_yoyos", []))
     if not isinstance(backup_source, list):
@@ -541,24 +506,17 @@ def normalize_candidate(base: dict[str, Any], candidate: dict[str, Any]) -> dict
     result["backup_yoyos"] = [normalize_yoyo_record(item, width, height, "horizontal") for item in backup_source]
 
     strokes = normalize_polylines(candidate, width, height)
-    result["string_polylines_pixel"] = strokes or None
-    result["string_polylines_2d"] = [
-        [pixel_to_normalized(item, width, height) for item in stroke] for stroke in strokes
-    ] or None
-    result["string_polyline_pixel"] = strokes[0] if strokes else None
-    result["string_polyline_2d"] = result["string_polylines_2d"][0] if strokes else None
-
-
+    result["string_polylines_pixel"] = strokes
     masks = []
     for polygon in candidate.get("string_mask_polygons_pixel") or []:
         points = normalize_points(polygon, width, height)
         if points:
             masks.append(points)
-    result["string_mask_polygons_pixel"] = masks or None
+    result["string_mask_polygons_pixel"] = masks
     path = candidate.get("string_path")
     if path is None and strokes and result["string_visibility"] in {"visible", "partial"}:
         path = observed_path_from_strokes(strokes)
-    result["string_path"] = normalize_path(path, width, height)
+    result["string_path"] = normalize_path(path, width, height, strokes)
     division = str(candidate.get("yoyo_division", result.get("yoyo_division", "1A"))).upper()
     result["yoyo_division"] = division if division in YOYO_DIVISIONS else "1A"
     scene = str(candidate.get("scene_label", result.get("scene_label", "unknown"))).lower()
@@ -569,12 +527,9 @@ def normalize_candidate(base: dict[str, Any], candidate: dict[str, Any]) -> dict
     bad_case = candidate.get("bad_case", result.get("bad_case", []))
     result["bad_case"] = sorted({str(item).strip() for item in (bad_case or []) if str(item).strip()})
     if result["string_visibility"] == "not_visible":
-        result["string_polylines_pixel"] = None
-        result["string_polylines_2d"] = None
-        result["string_polyline_pixel"] = None
-        result["string_polyline_2d"] = None
-        result["string_mask_polygons_pixel"] = None
-        result["string_path"] = normalize_path(None, width, height)
+        result["string_polylines_pixel"] = []
+        result["string_mask_polygons_pixel"] = []
+        result["string_path"] = normalize_path(None, width, height, [])
         if "string_not_visible" not in result["bad_case"]:
             result["bad_case"].append("string_not_visible")
     elif "string_not_visible" in result["bad_case"]:
@@ -625,16 +580,12 @@ def initial_label(
             "trick_orientation": "unknown",
             "presentation_orientation": "unknown",
             "bbox_pixel": None,
-            "bbox_2d": None,
             "bbox_review_status": "auto_labeled_needs_review",
         },
         "backup_yoyos": [],
         "string_visibility": "uncertain",
-        "string_polylines_pixel": None,
-        "string_polylines_2d": None,
-        "string_polyline_pixel": None,
-        "string_polyline_2d": None,
-        "string_mask_polygons_pixel": None,
+        "string_polylines_pixel": [],
+        "string_mask_polygons_pixel": [],
         "yoyo_division": "1A",
         "scene_label": "unknown",
         "string_path": {
@@ -1258,10 +1209,10 @@ def validate_label(
         errors.append("unsupported scene_label")
     yoyo_visibility = str(active.get("visibility", "uncertain"))
     trick_orientation = str(active.get("trick_orientation", "unknown"))
-    strokes = label.get("string_polylines_pixel") or []
+    strokes = label["string_polylines_pixel"]
     valid_strokes = []
     if not isinstance(strokes, list):
-        errors.append("string_polylines_pixel must be a list or null")
+        errors.append("string_polylines_pixel must be a list")
     else:
         for index, stroke in enumerate(strokes):
             valid_strokes.append(validate_points(stroke, width, height, f"string_polylines_pixel[{index}]", 2, errors, warnings))
@@ -1321,7 +1272,7 @@ def validate_label(
         if not isinstance(path_item, dict):
             errors.append(f"string_path.paths[{path_index}] must be an object")
             continue
-        points = validate_points(path_item.get("points_pixel"), width, height, f"string_path.paths[{path_index}].points_pixel", 2, errors, warnings)
+        points = validate_points(path_points(path_item, strokes), width, height, f"string_path.paths[{path_index}].points_pixel", 2, errors, warnings)
         for endpoint_name, point_index in (("start_anchor", 0), ("end_anchor", -1)):
             anchor = str(path_item.get(endpoint_name, "unknown"))
             if anchor not in PATH_ANCHORS:
@@ -1487,7 +1438,7 @@ def render_layer(
                 )
     colors = {"temporal": "#FF9F1C", "inferred": "#FF4FD8"}
     for path_item in (label.get("string_path") or {}).get("paths") or []:
-        points = [scale_point(item, scale) for item in path_item.get("points_pixel") or []]
+        points = [scale_point(item, scale) for item in path_points(path_item, label["string_polylines_pixel"])]
         for edge in path_item.get("edges") or []:
             start, end = int(edge.get("from", -1)), int(edge.get("to", -1))
             if not (0 <= start < len(points) and 0 <= end < len(points)):
@@ -1524,7 +1475,7 @@ def geometry_bounds(label: dict[str, Any]) -> tuple[float, float, float, float] 
     for stroke in label.get("string_polylines_pixel") or []:
         points.extend(stroke)
     for path_item in (label.get("string_path") or {}).get("paths") or []:
-        points.extend(path_item.get("points_pixel") or [])
+        points.extend(path_points(path_item, label["string_polylines_pixel"]))
     for record in [(label.get("active_yoyo") or {}), *(label.get("backup_yoyos") or [])]:
         raw_bbox = record.get("bbox_pixel") if isinstance(record, dict) else None
         if raw_bbox:
@@ -1576,7 +1527,7 @@ def command_render(args: argparse.Namespace) -> int:
                 box = record["bbox_pixel"]
                 record["bbox_pixel"] = [box[0] - offset_x, box[1] - offset_y, box[2] - offset_x, box[3] - offset_y]
         for path_item in (detail_label.get("string_path") or {}).get("paths") or []:
-            for item in path_item.get("points_pixel") or []:
+            for item in path_points(path_item, detail_label["string_polylines_pixel"]):
                 item[0] -= offset_x
                 item[1] -= offset_y
         crop = raw.crop(crop_box)
@@ -1800,14 +1751,14 @@ def command_export(args: argparse.Namespace) -> int:
         group = clean_id(str(label.get("source_group") or "images"))
         target = output / "labels" / group / path.name
         image_source = resolve_source_image(label, path)
-        image_target = output / "images" / group / image_source.name
+        image_target = output / "images" / group / (path.stem + image_source.suffix.lower())
         visualization_target = output / "visualizations" / group / f"{path.stem}_overlay.jpg"
         target.parent.mkdir(parents=True, exist_ok=True)
         image_target.parent.mkdir(parents=True, exist_ok=True)
         visualization_target.parent.mkdir(parents=True, exist_ok=True)
         exported_label = copy.deepcopy(label)
         exported_label["source_image_original"] = str(image_source)
-        exported_label["source_image"] = str(Path("..", "..", "images", group, image_source.name))
+        exported_label["source_image"] = image_target.relative_to(output).as_posix()
         exported_label["visualization"] = str(
             Path("..", "..", "visualizations", group, visualization_target.name)
         )

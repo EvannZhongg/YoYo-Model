@@ -181,23 +181,10 @@ def orientation_crop_box(
     yoyo: dict[str, Any] | None,
 ) -> tuple[int, int, int, int]:
     """Match the yoyo-only square crop used by the orientation training view."""
-    bbox = (yoyo or {}).get("bbox")
-    if (
-        isinstance(bbox, list)
-        and len(bbox) == 4
-        and float(bbox[2]) > float(bbox[0])
-        and float(bbox[3]) > float(bbox[1])
-    ):
-        x1, y1, x2, y2 = (float(value) for value in bbox)
-        center_x, center_y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        span = max(x2 - x1, y2 - y1)
-        side = min(float(min(width, height)), max(span * 3.0, min(width, height) * 0.12))
-    else:
-        side = float(min(width, height)) * 0.28
-        center_x, center_y = width / 2.0, height / 2.0
-    left = max(0.0, min(center_x - side / 2.0, width - side))
-    top = max(0.0, min(center_y - side / 2.0, height - side))
-    return int(round(left)), int(round(top)), int(round(left + side)), int(round(top + side))
+    from common.annotations import valid_bbox
+    from common.orientation import crop_box
+
+    return crop_box(width, height, valid_bbox((yoyo or {}).get("bbox")))
 
 
 def load_orientation_model(

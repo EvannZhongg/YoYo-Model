@@ -7,7 +7,7 @@
 所有命令行入口集中在 `cli/`，从项目根目录使用 `python -m` 调用，查看任一命令的参数说明：
 
 ```powershell
-.\.venv\Scripts\python.exe -m cli.training.train --help
+.\.venv\Scripts\python.exe -m cli.training.train_detection --help
 ```
 
 ## 当前数据集
@@ -15,13 +15,13 @@
 统一数据集目录：
 
 ```text
-datasets/1Ayoyo_dataset/
+datasets/1Ayoyo_training/
   manifest.json
   canonical/
   detection/
   string_segmentation/
-  orientation/
-  orientation_roi/
+  orientation_roi_three/
+  orientation_roi_four/
 ```
 
 `manifest.json` 是训练数据身份和来源隔离策略的唯一依据。训练和评估都会校验 manifest；不要在模型训练完成后重建或修改对应 manifest。
@@ -30,16 +30,24 @@ datasets/1Ayoyo_dataset/
 
 ```powershell
 .\.venv\Scripts\python.exe -m cli.dataset.prepare_training --clear
-.\.venv\Scripts\python.exe -m cli.dataset.prepare_orientation_view --clear
+.\.venv\Scripts\python.exe -m cli.dataset.prepare_orientation_view --classes 3 --clear
+.\.venv\Scripts\python.exe -m cli.dataset.prepare_orientation_view --classes 4 --clear
 ```
 
 对已有输出执行 `--clear` 时会默认冻结当前 manifest 的来源组拆分：旧来源保留原 `train/val/test`，新增来源只进入 `train`。只有在有意创建全新评估协议时才使用 `--resplit`；也可用 `--freeze-splits-from <manifest.json>` 明确指定拆分血缘。
 
-当前标签包含：
+当前标注使用 `agent_yoyo_string_annotation_v6`。`source_image` 相对于包含 `images/` 和 `labels/` 的目录，
+训练与审核按同一相对文件名定位图片，使用 `image_sha256` 校验图片身份。
+`manifest.json` 的 `records` 保存样本索引。训练集基于 `annotations/` 下已审核的来源物化。
+对现有标签做修改后，先重新核验并导出，再从导出目录构建新的训练版本。已绑定生产权重的快照保持原路径和哈希。
+
+标签字段包括
 
 - `active_yoyo`（当前使用悠悠球）的可见性、bbox、方向和审核字段
 - `backup_yoyos`（备用悠悠球数组），每项与 `active_yoyo` 使用相同结构
-- 绳线可见性和几何标注
+- `bbox_pixel` 与 `string_polylines_pixel` 使用原图像素。空框用 `null`，空集合用 `[]`
+- `string_path.paths[].line_index` 引用从零开始的折线序号，另有独立重建几何时使用 `points_pixel`。推断边只用于路径重建
+- `string_visibility` 和 `string_review_status` 共同标识绳线监督，正例需提供有效折线或掩码
 - `trick_orientation` 三分类：`horizontal`、`normal`、`not_applicable`
 - `presentation_orientation` 画面朝向：`frontal`、`edge_horizontal`、`edge_vertical`、`unknown`
 - 人工审核状态和来源信息
@@ -48,26 +56,18 @@ RTMPose-m WholeBody 仅在视频追踪运行时使用，其 ONNX 模型只存放
 
 ## 主训练流程
 
-三类模型使用彼此独立的训练入口；数据集物化仍由 `training_v3` 负责：
+检测、绳线和方向训练各自生成 `run_manifest.json` 和 checkpoint。方向视图共享来源拆分与裁剪规则，
+可以同时生成。Workbench 中 `orientation_three` 和 `orientation_four` 对应以下两个训练目录。
 
 ```powershell
-.\.venv\Scripts\python.exe -m cli.training.train `
-  --dataset-dir datasets/1Ayoyo_dataset `
-  --project-dir runs/detection `
-  --epochs 100 `
-  --device 0 `
-  --auto-download
+.\.venv\Scripts\python.exe -m cli.training.train_detection --dataset-dir datasets/1Ayoyo_training
+.\.venv\Scripts\python.exe -m cli.training.train_string --dataset-dir datasets/1Ayoyo_training/string_segmentation
+.\.venv\Scripts\python.exe -m cli.training.train_orientation --view-manifest datasets/1Ayoyo_training/orientation_roi_three/manifest.json
+.\.venv\Scripts\python.exe -m cli.training.train_orientation --view-manifest datasets/1Ayoyo_training/orientation_roi_four/manifest.json
 ```
 
-检测、绳线识别和方向模型分别使用：
-
-```powershell
-.\.venv\Scripts\python.exe -m cli.training.train_detection --dataset-dir datasets/1Ayoyo_dataset
-.\.venv\Scripts\python.exe -m cli.training.train_string --dataset-dir datasets/1Ayoyo_dataset/string_segmentation
-.\.venv\Scripts\python.exe -m cli.training.train_orientation --view-manifest datasets/1Ayoyo_dataset/orientation_roi/manifest.json
-```
-
-每条路径独立产生自己的 `run_manifest.json` 和 checkpoint，不再通过单一多任务命令生成 suite。
+显式指定初始化权重时，训练记录校验父运行中记录的权重 SHA-256、训练来源和晋升资格。
+混合权重同时核对两个父运行。来源不明、哈希无法验证或与验证及测试来源重叠的运行仅供分析。
 
 语义绳模型使用统一数据集的 `string_segmentation` view。当前生产权重由原
 MobileNetV3-FPN 继续训练 4 轮，训练尺寸为 960×544，验证和推理尺寸为 1088×608。
@@ -90,28 +90,14 @@ gh release download string-20261114 --repo EvannZhongg/YoYo-Model --pattern best
 gh release download string-20261114 --repo EvannZhongg/YoYo-Model --pattern run_manifest.json --dir runs/experiments/semantic_resolution_960x544_s20261114
 ```
 
-ROI 方向模型使用（默认四分类画面朝向视图）：
-
-```powershell
-.\.venv\Scripts\python.exe -m cli.training.train_orientation `
-  --view-manifest datasets/1Ayoyo_dataset/orientation_roi/manifest.json `
-  --project-dir runs/v2v3 `
-  --device 0
-```
-
-`prepare_orientation_view` 默认以 `presentation_orientation` 生成四分类训练视图；
-追踪时将 `frontal/edge_vertical` 映射为 `normal`、`edge_horizontal` 映射为
-`horizontal`、`unknown` 映射为 `not_applicable`，对外输出仍是
-`trick_orientation` 三分类。三分类训练视图可直接调用
-`training_v3.orientation_three.build_orientation_view`，四分类训练视图可调用
-`training_v3.orientation_four.build_orientation_view`；两者共用 ROI 裁剪和
-manifest 生成流程。当前默认部署权重本身是三分类模型。
-
-Gradio 的训练页签按所选路径调用对应入口，评估器根据 run manifest 的 task 选择同一路径的 evaluator。
+方向三分类使用 `horizontal`、`normal`、`not_applicable`。四分类使用 `presentation_orientation`，
+追踪时将 `frontal/edge_vertical` 映射为 `normal`、`edge_horizontal` 映射为 `horizontal`、
+`unknown` 映射为 `not_applicable`。默认部署使用三分类模型。
 
 ## 模型评估
 
-只评估带 `run_manifest.json` 的独立训练运行：
+Workbench 和命令行共用 `cli.training.evaluate`，按 `run_manifest.json` 的任务选择评估器。
+终端摘要显示任务、有效样本数、关键指标、警告和结果路径。完整指标写入运行目录。
 
 ```powershell
 .\.venv\Scripts\python.exe -m cli.training.evaluate runs/v2v3/<run-name> --device 0
@@ -123,7 +109,9 @@ Gradio 的训练页签按所选路径调用对应入口，评估器根据 run ma
 2 个原图像素采样，汇总 8 像素容差下的命中点数计算 Centerline F1@8。漏检计入召回，
 审核通过的无绳帧中检出的线段计入精度。只有掩码的正例纳入 Presence 和像素指标。
 Presence 按标注可见性和解码后是否存在线段统计，Pixel Dice 用于掩码诊断。
-静态结果写入 `<split>_semantic_metrics_v2.json`。连续集晋升仍使用独立的追踪回放。
+静态结果写入 `<split>_semantic_metrics_v2.json`。连续集晋升使用独立的追踪回放。
+连续评估中，悠悠球和方向仅统计有框审核依据且可判定的帧，绳线仅统计已审核的几何或明确的负例。
+方向回放保留完整时间顺序，切换与恢复延迟只在连续有效帧内统计。独立方向评估采用 v2 协议，完整追踪评估采用 v3 协议。跨版本对比需在同一协议重评。
 
 当前已固化的训练版本、独立测试指标和权重哈希见 [`reports/training.md`](reports/training.md)。
 
@@ -150,6 +138,7 @@ Presence 按标注可见性和解码后是否存在线段统计，Pixel Dice 用
 `orientation` CLI 仍可使用各自设备覆盖。语义绳线模型的输入尺寸从 checkpoint 的
 `model_config` 读取，不在运行配置中重复声明。
 
+独立绳线识别、完整追踪和静态评估共用 `tracking.string_inference_scale` 的尺寸计算。
 `string_tracking.confidence` 是语义阈值下限。实际阈值取 checkpoint 验证阈值和该值
 的较大者。当前默认实际阈值为 `0.92`。
 

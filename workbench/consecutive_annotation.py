@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from workbench.server import threaded_server_functions
+from workbench.annotation_editor import annotation_editor
 
 from common.files import atomic_write_text
 from workbench import dataset_annotation as base
@@ -16,8 +16,33 @@ CONSECUTIVE_FILENAME = "consecutive_groups.json"
 CONSECUTIVE_SCHEMA_VERSION = "yoyo_consecutive_groups_v1"
 
 
-def _read_groups(dataset_path: str | Path, *, allow_gaps: bool = False) -> tuple[Path, dict[str, Any]]:
+TEMPORAL_SAMPLING_METHOD = "evenly_spaced_non_overlapping_consecutive_groups"
+TEMPORAL_MARKER = "within_group_repeated_frames_allowed"
+
+
+def _is_temporal_dataset(dataset: Path) -> bool:
+    if dataset.name == "1Ayoyo_temporal":
+        return True
+    manifest_path = dataset / "manifest.json"
+    sampling_path = dataset / "sampling_manifest.json"
+    if not manifest_path.is_file() or not sampling_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        sampling = json.loads(sampling_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return bool(
+        manifest.get("schema_version") == "yoyo_consecutive_annotation_dataset_v1"
+        and manifest.get("deduplication", {}).get(TEMPORAL_MARKER) is True
+        and sampling.get("sampling_method") == TEMPORAL_SAMPLING_METHOD
+    )
+
+
+def _read_groups(dataset_path: str | Path, *, temporal: bool = False) -> tuple[Path, dict[str, Any]]:
     dataset = base._managed_dataset_path(dataset_path)
+    if _is_temporal_dataset(dataset) != temporal:
+        raise ValueError("dataset does not match the requested frame editor")
     path = dataset / CONSECUTIVE_FILENAME
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
@@ -64,8 +89,8 @@ def _read_groups(dataset_path: str | Path, *, allow_gaps: bool = False) -> tuple
             seen_samples.add(normalized_key)
             keys.append(normalized_key)
             indices.append(int(frame["frame_index"]))
-        if (not allow_gaps and indices != list(range(indices[0], indices[-1] + 1))) or (
-            allow_gaps and indices != sorted(set(indices))
+        if (not temporal and indices != list(range(indices[0], indices[-1] + 1))) or (
+            temporal and indices != sorted(set(indices))
         ):
             raise ValueError(f"frame indices are not consecutive in group: {group_id}")
         if int(group.get("selected_start_frame")) != indices[0]:
@@ -113,8 +138,8 @@ def _group_summary(group: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def open_consecutive_annotation_dataset(dataset_path: str, *, allow_gaps: bool = False) -> dict[str, Any]:
-    dataset, metadata = _read_groups(dataset_path, allow_gaps=allow_gaps)
+def open_consecutive_annotation_dataset(dataset_path: str) -> dict[str, Any]:
+    dataset, metadata = _read_groups(dataset_path)
     return _open_consecutive_annotation_dataset(dataset, metadata)
 
 
@@ -201,6 +226,11 @@ def save_consecutive_annotation_sample(
 ) -> dict[str, Any]:
     """Save one frame and optionally overwrite every later frame in its group."""
     dataset, metadata = _read_groups(dataset_path)
+    return _save_group_frame(dataset, metadata, sample_key, edit_json, propagate_remaining)
+
+
+def _save_group_frame(dataset: Path, metadata: dict, sample_key: str, edit_json: str | dict,
+                      propagate_remaining: bool) -> dict[str, Any]:
     edit = json.loads(edit_json) if isinstance(edit_json, str) else edit_json
     if not isinstance(edit, dict):
         raise ValueError("annotation edit must be an object")
@@ -287,89 +317,13 @@ def ui_select_consecutive_group_range(payload: dict[str, Any]) -> dict[str, Any]
     )
 
 
-def _component_html() -> str:
-    html = base.DATASET_ANNOTATION_HTML.replace("yda", "yca")
-    html = html.replace("数据标注</h2>", "连续帧标注</h2>", 1)
-    sequence_bar = r"""
-  <section class="yca__sequence-bar" aria-label="连续帧区间">
-    <label>连续组<select id="yca-group-select"></select></label>
-    <label>起点帧<input id="yca-start-frame" type="number" step="1"></label>
-    <label>结束帧<input id="yca-end-frame" type="number" step="1"></label>
-    <button class="yca__button yca__button--primary" id="yca-confirm-range" type="button">确认区间</button>
-    <output id="yca-group-status">选择连续组后确认标注范围</output>
-  </section>
-"""
-    html = html.replace("保存标注</button>", "保存当前</button><button class=\"yca__button yca__sync-save\" id=\"yca-sync-save\" type=\"button\">同步后续帧</button>", 1)
-    return html.replace("  <main class=\"yca__workspace\">", sequence_bar + "  <main class=\"yca__workspace\">")
-
-
-def _component_css() -> str:
-    return base.DATASET_ANNOTATION_CSS.replace("yda", "yca") + r"""
-.yca__sequence-bar { align-items:end; background:#eef3ef; border-bottom:1px solid var(--line); display:grid; gap:8px; grid-template-columns:minmax(180px,1fr) 110px 110px auto minmax(220px,1.4fr); padding:9px 12px; }
-.yca__sequence-bar output { align-self:center; color:var(--muted); font-size:11px; overflow-wrap:anywhere; }
-.yca__record-actions { grid-template-columns:1fr 1fr 1fr; }
-.yca__sync-save { background:#eef3ef!important; border-color:#8eaa99!important; color:#245943!important; }
-@media (max-width:820px) { .yca__sequence-bar { grid-template-columns:1fr 1fr; } .yca__sequence-bar label:first-child,.yca__sequence-bar output { grid-column:1/-1; } }
-"""
-
-
-def _component_js() -> str:
-    script = base.DATASET_ANNOTATION_JS.replace("yda", "yca")
-    script = script.replace("ui_list_annotation_datasets", "ui_list_consecutive_annotation_datasets")
-    script = script.replace("ui_open_annotation_dataset", "ui_open_consecutive_annotation_dataset")
-    script = script.replace("ui_load_annotation_sample", "ui_load_consecutive_annotation_sample")
-    script = script.replace("ui_save_annotation_sample", "ui_save_consecutive_annotation_sample")
-    script = script.replace(
-        "ui_set_annotation_sample_reviewed",
-        "ui_set_consecutive_annotation_sample_reviewed",
-    )
-    script = script.replace(
-        "const state = {dataset:null,samples:[]",
-        "const state = {dataset:null,allSamples:[],currentGroup:null,samples:[]",
-    )
-    start = script.index("function installDataset(result){")
-    end = script.index("\n", start)
-    group_install = r'''function activateGroup(groupId,selectFirst=true){const group=state.dataset?.groups.find(item=>item.group_id===groupId);if(!group)return;state.currentGroup=groupId;state.samples=state.allSamples.filter(item=>item.group_id===groupId);$("#yca-group-select").value=groupId;$("#yca-start-frame").value=group.selected_start_frame;$("#yca-end-frame").value=group.selected_end_frame;$("#yca-start-frame").min=group.selected_start_frame;$("#yca-start-frame").max=group.selected_end_frame;$("#yca-end-frame").min=group.selected_start_frame;$("#yca-end-frame").max=group.selected_end_frame;$("#yca-group-status").textContent=`原始 f${group.original_start_frame}-f${group.original_end_frame} · 当前 ${group.frame_count} 帧${group.propagated?" · 已从起点初始化":" · 保存起点帧后自动初始化后续帧"}`;state.sample=null;renderSamples();if(selectFirst&&state.samples.length)selectSample(state.samples[0].key);}
-function installGroups(result,preferredGroup=""){state.dataset=result;state.allSamples=result.samples;const select=$("#yca-group-select");select.replaceChildren();result.groups.forEach(group=>select.add(new Option(`${group.name} · f${group.selected_start_frame}-f${group.selected_end_frame}`,group.group_id)));activateGroup(result.groups.some(group=>group.group_id===preferredGroup)?preferredGroup:result.groups[0].group_id,false);}
-function installDataset(result){installGroups(result);state.dirty=false;$("#yca-status").textContent=`已加载 ${result.groups.length} 个连续组、${result.sample_count} 帧`;}'''
-    script = script[:start] + group_install + script[end:]
-
-    old_save_start = 'try{const result=await server.ui_save_consecutive_annotation_sample({dataset_path:state.dataset.dataset_path,sample_key:state.sample.key,edit});'
-    new_save_start = 'try{const savedKey=state.sample.key;const result=await server.ui_save_consecutive_annotation_sample({dataset_path:state.dataset.dataset_path,sample_key:savedKey,edit,propagate_remaining:false});'
-    script = script.replace(old_save_start, new_save_start)
-    script = script.replace(
-        'toast("当前标注已保存");}catch(error)',
-        'if(result.propagated_count){const refreshed=await server.ui_open_consecutive_annotation_dataset({dataset_path:state.dataset.dataset_path});installGroups(refreshed,state.currentGroup);await selectSample(savedKey);toast(`已保存，并初始化后续 ${result.propagated_count} 帧`);}else toast("当前标注已保存");}catch(error)',
-        1,
-    )
-    bindings = r'''
-$("#yca-sync-save").onclick=async()=>{if(!state.sample)return;if(state.activeLine!==null)finishLine();const edit={active_yoyo:state.activeYoyo,backup_yoyos:state.backups,string_visibility:$("#yca-string-visibility").value,string_polylines_pixel:state.lines,string_review_status:$("#yca-review-status").value,reviewer:$("#yca-reviewer").value};const remaining=state.samples.length-state.current-1;if(!window.confirm(`保存当前帧，并用其标注覆盖后续 ${remaining} 帧吗？`))return;$("#yca-validation").textContent="正在同步保存...";$("#yca-sync-save").disabled=true;try{const savedKey=state.sample.key;const result=await server.ui_save_consecutive_annotation_sample({dataset_path:state.dataset.dataset_path,sample_key:savedKey,edit,propagate_remaining:true});state.dirty=false;const refreshed=await server.ui_open_consecutive_annotation_dataset({dataset_path:state.dataset.dataset_path});installGroups(refreshed,state.currentGroup);await selectSample(savedKey);$("#yca-validation").textContent="";toast(`当前帧已保存，并同步 ${result.propagated_count} 个后续帧`);}catch(error){$("#yca-validation").textContent=error?.message||String(error);}finally{$("#yca-sync-save").disabled=false;}};
-$("#yca-group-select").addEventListener("change",event=>{if(state.dirty&&!window.confirm("当前修改尚未保存，确定切换连续组吗？")){event.target.value=state.currentGroup;return;}activateGroup(event.target.value);});
-$("#yca-confirm-range").onclick=async()=>{if(!state.dataset||!state.currentGroup)return;if(state.dirty)return toast("请先保存当前修改");const start=Number($("#yca-start-frame").value),end=Number($("#yca-end-frame").value);if(!Number.isInteger(start)||!Number.isInteger(end))return toast("起点帧和结束帧必须是整数");if(!window.confirm(`确认将当前连续组保留为 f${start} 到 f${end} 吗？范围外帧会从连续组元数据中移除。`))return;$("#yca-confirm-range").disabled=true;try{const refreshed=await server.ui_select_consecutive_group_range({dataset_path:state.dataset.dataset_path,group_id:state.currentGroup,start_frame:start,end_frame:end});installGroups(refreshed,state.currentGroup);await selectSample(state.samples[0].key);toast(`已保留 ${state.samples.length} 帧`);}catch(error){toast(`区间保存失败：${error?.message||error}`);}finally{$("#yca-confirm-range").disabled=false;}};
-'''
-    return script.replace(
-        '$("#yca-zoom").addEventListener("input",event=>setZoom(Number(event.target.value)));',
-        bindings + '$("#yca-zoom").addEventListener("input",event=>setZoom(Number(event.target.value)));',
-    )
-
-
 def consecutive_annotation_component_kwargs() -> dict[str, Any]:
-    from workbench.preannotation import ui_preannotate_dataset
-
-    return {
-        "value": _component_html(),
-        "css_template": _component_css(),
-        "js_on_load": _component_js(),
-        "apply_default_css": False,
-        "container": False,
-        "padding": False,
-        "server_functions": threaded_server_functions([
-            ui_list_consecutive_annotation_datasets,
-            ui_open_consecutive_annotation_dataset,
-            ui_load_consecutive_annotation_sample,
-            ui_save_consecutive_annotation_sample,
-            ui_set_consecutive_annotation_sample_reviewed,
-            ui_select_consecutive_group_range,
-            ui_preannotate_dataset,
-        ]),
-    }
+    return annotation_editor(
+        "consecutive",
+        list_datasets=ui_list_consecutive_annotation_datasets,
+        open_dataset=ui_open_consecutive_annotation_dataset,
+        load=ui_load_consecutive_annotation_sample,
+        save=ui_save_consecutive_annotation_sample,
+        review=ui_set_consecutive_annotation_sample_reviewed,
+        group_action=ui_select_consecutive_group_range,
+    )

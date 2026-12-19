@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from common.files import sha256_file
+from training_v3.run_manifest import json_value, metric_summary
 
 
 def _check_dataset_manifest(
@@ -34,23 +35,6 @@ def _check_dataset_manifest(
 
 def _artifact_suffix(dataset_matches_checkpoint: bool, current_manifest_hash: str) -> str:
     return "" if dataset_matches_checkpoint else f"_external_{current_manifest_hash[:12]}"
-
-
-def _json_value(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, dict):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
-    if hasattr(value, "tolist"):
-        return _json_value(value.tolist())
-    if hasattr(value, "item"):
-        try:
-            return value.item()
-        except (TypeError, ValueError):
-            pass
-    return str(value)
 
 
 def _detection_recall_from_confusion(
@@ -101,7 +85,8 @@ def evaluate_run(
         allow_dataset_mismatch,
     )
     weights = Path(run_manifest["artifacts"]["best"])
-    if sha256_file(weights) != run_manifest["artifacts"]["best_sha256"]:
+    weights_hash = sha256_file(weights)
+    if weights_hash != run_manifest["artifacts"]["best_sha256"]:
         raise RuntimeError("Best weights hash does not match the training run manifest")
     if task == "binary_semantic_segmentation":
         from config import TRACKING_CONFIG
@@ -132,6 +117,8 @@ def evaluate_run(
     source_groups = dataset_manifest.get("source_groups") or dataset_manifest["split_policy"]["source_groups"]
     split_counts = dataset_manifest["counts"][split]
     sample_count = int(split_counts.get("samples", split_counts.get("total", 0)))
+    if task == "detection":
+        sample_count = int(split_counts["detection_samples"])
     artifact_suffix = _artifact_suffix(dataset_matches_checkpoint, current_dataset_hash)
     evaluation_name = f"{split}_evaluation{artifact_suffix}"
     val_kwargs: dict[str, Any] = {
@@ -147,10 +134,10 @@ def evaluate_run(
     if device:
         val_kwargs["device"] = device
     results = model.val(**val_kwargs)
-    metrics = _json_value(getattr(results, "results_dict", {}))
+    metrics = json_value(getattr(results, "results_dict", {}))
     confusion = getattr(getattr(results, "confusion_matrix", None), "matrix", None)
     if confusion is not None:
-        matrix = _json_value(confusion)
+        matrix = json_value(confusion)
         class_names = [str(model.names[index]) for index in sorted(model.names)]
         per_class_recall, full_matrix = _detection_recall_from_confusion(matrix, class_names)
         metrics["confusion_matrix_predicted_by_true"] = full_matrix
@@ -170,7 +157,7 @@ def evaluate_run(
         "dataset_matches_checkpoint": dataset_matches_checkpoint,
         "warnings": [mismatch_warning] if mismatch_warning else [],
         "weights": str(weights),
-        "weights_sha256": sha256_file(weights),
+        "weights_sha256": weights_hash,
         "source_groups": source_groups[split],
         "sample_count": sample_count,
         "parameters": val_kwargs,
@@ -180,18 +167,19 @@ def evaluate_run(
     metrics_path = run_dir / f"{split}_metrics{artifact_suffix}.json"
     metrics_path.write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     if dataset_matches_checkpoint and split == "test":
-        promotion_eligible = bool((run_manifest.get("initialization_lineage") or {}).get("promotion_eligible", True))
+        promotion_eligible = bool((run_manifest.get("initialization_lineage") or {}).get("promotion_eligible", False))
         run_manifest["promotion"] = {
-            "status": "test_evaluated_candidate" if promotion_eligible else "test_evaluated_ineligible_source_overlap",
+            "status": "test_evaluated_candidate" if promotion_eligible else "test_evaluated_ineligible_lineage",
             "test_metrics": str(metrics_path),
             "test_metrics_sha256": sha256_file(metrics_path),
             "note": (
                 "Candidate is recorded; deployment defaults are changed only by an explicit promotion step."
                 if promotion_eligible
-                else "Evaluation is recorded for analysis only; initialization lineage overlaps evaluation sources."
+                else "Evaluation is recorded for analysis only; initialization lineage is unverified or overlaps evaluation sources."
             ),
         }
         run_manifest_path.write_text(json.dumps(run_manifest, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    result["metrics_path"] = str(metrics_path)
     return result
 
 
@@ -216,11 +204,12 @@ def main() -> int:
         args.allow_dataset_mismatch,
         args.split,
     )
-    summary = {"task": result["task"], "sample_count": result["sample_count"], "metrics": result["metrics"]}
-    is_semantic = result["task"] == "binary_semantic_segmentation"
-    if is_semantic:
-        summary["metrics_path"] = result["metrics_path"]
-    print(json.dumps(summary, ensure_ascii=is_semantic, indent=2))
+    summary = {
+        "task": result["task"], "sample_count": result["sample_count"],
+        "metrics": metric_summary(result), "metrics_path": result["metrics_path"],
+        "warnings": result["warnings"],
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 

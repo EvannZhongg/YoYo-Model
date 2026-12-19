@@ -18,14 +18,17 @@ class ConsecutiveAnnotationWorkbenchTests(unittest.TestCase):
     @staticmethod
     def _edit(orientation: str, x1: int) -> dict:
         return {
-            "yoyo_visibility": "visible",
-            "trick_orientation": orientation,
-            "presentation_orientation": "frontal" if orientation == "normal" else "edge_horizontal",
-            "yoyo_bbox_pixel": [x1, 10, x1 + 20, 30],
+            "active_yoyo": {
+                "visibility": "visible",
+                "trick_orientation": orientation,
+                "presentation_orientation": "frontal" if orientation == "normal" else "edge_horizontal",
+                "bbox_pixel": [x1, 10, x1 + 20, 30],
+                "bbox_review_status": "reviewed",
+            },
+            "backup_yoyos": [],
             "string_visibility": "partial",
             "string_polylines_pixel": [[[5, 5], [25, 25]]],
             "string_review_status": "reviewed",
-            "bbox_review_status": "reviewed",
             "reviewer": "tester",
         }
 

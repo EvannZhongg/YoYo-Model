@@ -18,7 +18,7 @@ DATASET_SCHEMA = "yoyo_temporal_dataset_v1"
 SOURCE_DATASET_SCHEMA = "yoyo_consecutive_annotation_dataset_v1"
 GROUP_SCHEMA = "yoyo_consecutive_groups_v1"
 REVIEW_SCHEMA = "yoyo_temporal_review_v1"
-ANNOTATION_SCHEMA = "agent_yoyo_string_annotation_v5"
+ANNOTATION_SCHEMA = "agent_yoyo_string_annotation_v6"
 MIN_FRAMES = 3
 
 

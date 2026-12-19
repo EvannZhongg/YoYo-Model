@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,8 @@ import cv2
 import numpy as np
 import torch
 
+from common.files import sha256_file
+from training_v3.run_manifest import initialization_lineage
 from string_segmentation.evaluate_semantic import _artifact_suffix, _check_dataset_manifest, _read_image
 from string_segmentation.evaluate_consecutive import _group_artifact_stem
 from string_segmentation.semantic_metrics import (
@@ -38,7 +41,6 @@ from string_segmentation.semantic_model import (
     semantic_mask_observation,
 )
 from string_segmentation.train_semantic import (
-    _initialization_lineage,
     _reviewed_sample_weights,
     _scheduled_hard_negative_weight,
     parse_args,
@@ -118,7 +120,7 @@ class SemanticStringTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            lineage = _initialization_lineage(
+            lineage = initialization_lineage(
                 weights,
                 {"train": {"train-b"}, "val": {"leaked-val"}, "test": {"test-a"}},
             )
@@ -134,11 +136,15 @@ class SemanticStringTests(unittest.TestCase):
             weights.parent.mkdir(parents=True)
             weights.touch()
             (run_dir / "run_manifest.json").write_text(
-                '{"source_groups":{"train":["train-a"]}}',
+                json.dumps({
+                    "source_groups": {"train": ["train-a"]},
+                    "initialization_lineage": {"promotion_eligible": True},
+                    "artifacts": {"best_sha256": sha256_file(weights)},
+                }),
                 encoding="utf-8",
             )
 
-            lineage = _initialization_lineage(
+            lineage = initialization_lineage(
                 weights,
                 {"train": {"train-a", "train-b"}, "val": {"val-a"}, "test": {"test-a"}},
             )
@@ -146,12 +152,34 @@ class SemanticStringTests(unittest.TestCase):
         self.assertEqual(lineage["evaluation_source_overlap"], {"val": [], "test": []})
         self.assertTrue(lineage["promotion_eligible"])
 
+    def test_lineage_requires_parent_hash_and_propagates_ancestral_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            weights = run / "weights/best.pt"
+            weights.parent.mkdir()
+            weights.write_bytes(b"run")
+            groups = {"val": [], "test": ["held-out"]}
+            self.assertFalse(initialization_lineage(weights, groups)["promotion_eligible"])
+            document = {
+                "source_groups": {"train": ["train"]},
+                "initialization_lineage": {"promotion_eligible": True, "training_sources": ["held-out"]},
+                "artifacts": {"best_sha256": sha256_file(weights)},
+            }
+            (run / "run_manifest.json").write_text(json.dumps(document))
+            self.assertFalse(initialization_lineage(weights, groups)["promotion_eligible"])
+            weights.write_bytes(b"changed")
+            lineage = initialization_lineage(weights, {"val": [], "test": ["other"]})
+            self.assertFalse(lineage["parent_weights_verified"])
+            self.assertFalse(lineage["promotion_eligible"])
+
     def test_semantic_warm_start_without_source_inventory_is_ineligible(self):
         with tempfile.TemporaryDirectory() as directory:
             run_dir = Path(directory)
             weights = run_dir / "weights" / "best.pt"
+            weights.parent.mkdir()
+            weights.touch()
             (run_dir / "run_manifest.json").write_text('{"source_groups": {}}', encoding="utf-8")
-            lineage = _initialization_lineage(weights, {"val": {"val-a"}, "test": {"test-a"}})
+            lineage = initialization_lineage(weights, {"val": {"val-a"}, "test": {"test-a"}})
 
         self.assertFalse(lineage["promotion_eligible"])
 

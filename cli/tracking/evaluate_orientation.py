@@ -14,12 +14,13 @@ import cv2
 import numpy as np
 
 from common.files import sha256_file
+from common.annotations import orientation_target
 from common.orientation import (
     PRESENTATION_ORIENTATION_CLASS_ORDER,
-    PRESENTATION_TO_TRICK,
     TRICK_ORIENTATION_CLASS_ORDER,
     to_trick_probabilities,
     validate_orientation_names,
+    transition_metrics,
 )
 from config import BASE_DIR, ORIENTATION_CONFIG, TRACKING_CONFIG
 from video_tracking.orientation import (
@@ -31,7 +32,7 @@ from video_tracking.orientation import (
 
 def _load_raw_predictions(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("schema_version") != "yoyo_orientation_sequence_raw_predictions_v1":
+    if payload.get("schema_version") != "yoyo_orientation_sequence_raw_predictions_v2":
         raise ValueError(f"Unsupported raw orientation predictions: {path}")
     return payload
 
@@ -62,17 +63,13 @@ def _predict_dataset(
             image_path = dataset_dir / Path(item["image"])
             image = _read_image(image_path)
             height, width = image.shape[:2]
-            active_yoyo = annotation.get("active_yoyo") or {
-                "bbox_pixel": annotation.get("yoyo_bbox_pixel"),
-                "presentation_orientation": annotation.get("presentation_orientation"),
-                "trick_orientation": annotation.get("trick_orientation"),
-            }
+            active_yoyo = annotation["active_yoyo"]
             bbox = active_yoyo.get("bbox_pixel")
             yoyo = {"bbox": [float(value) for value in bbox]} if isinstance(bbox, list) and len(bbox) == 4 else None
             left, top, right, bottom = orientation_crop_box(width, height, yoyo)
             crops.append(image[top:bottom, left:right])
-            presentation_target = str(active_yoyo.get("presentation_orientation") or "")
-            trick_target = str(active_yoyo.get("trick_orientation") or PRESENTATION_TO_TRICK.get(presentation_target, "unknown"))
+            trick_target = orientation_target(annotation)
+            presentation_target = active_yoyo["presentation_orientation"] if trick_target else None
             records.append({
                 "group_id": str(group["group_id"]),
                 "source_group": str(group.get("source_group") or group["group_id"]),
@@ -115,7 +112,7 @@ def _predict_dataset(
         record["predicted"] = max(coarse_probabilities, key=coarse_probabilities.get)
         record["confidence"] = float(max(coarse_probabilities.values()))
     return {
-        "schema_version": "yoyo_orientation_sequence_raw_predictions_v1",
+        "schema_version": "yoyo_orientation_sequence_raw_predictions_v2",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "dataset_dir": str(dataset_dir),
         "groups_sha256": sha256_file(groups_path),
@@ -195,6 +192,9 @@ def _replay(
 
 
 def _metrics(records: list[dict[str, Any]], predictions: dict[str, str]) -> dict[str, Any]:
+    records = [item for item in records if item["target"] in TRICK_ORIENTATION_CLASS_ORDER]
+    if not records:
+        raise ValueError("No reviewed orientation targets")
     by_group: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         by_group[str(record["group_id"])].append(record)
@@ -208,12 +208,8 @@ def _metrics(records: list[dict[str, Any]], predictions: dict[str, str]) -> dict
         target = [str(item["target"]) for item in group_records]
         predicted = [predictions[f"{group_id}:{item['frame_index']}"] for item in group_records]
         group_correct = sum(left == right for left, right in zip(target, predicted))
-        group_predicted_switches = sum(left != right for left, right in zip(predicted, predicted[1:]))
-        group_target_switches = sum(left != right for left, right in zip(target, target[1:]))
-        group_isolated = sum(
-            predicted[index - 1] == predicted[index + 1] != predicted[index]
-            and target[index - 1] == target[index] == target[index + 1]
-            for index in range(1, len(group_records) - 1)
+        group_target_switches, group_predicted_switches, group_isolated, _ = transition_metrics(
+            [int(item["frame_index"]) for item in group_records], target, predicted
         )
         group_metrics[group_id] = {
             "frame_count": len(group_records),
@@ -350,7 +346,7 @@ def main() -> int:
         and every_group_non_decreasing
     )
     result = {
-        "schema_version": "yoyo_orientation_temporal_evaluation_v1",
+        "schema_version": "yoyo_orientation_temporal_evaluation_v2",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "dataset_dir": str(dataset_dir),
         "raw_predictions": str(raw_path),

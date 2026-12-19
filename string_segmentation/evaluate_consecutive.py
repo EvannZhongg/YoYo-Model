@@ -24,10 +24,10 @@ from string_segmentation.semantic_model import (
 )
 from video_tracking.sequence_metrics import evaluate_sequence
 from video_tracking.string_tracker import estimate_string
+from string_segmentation.semantic_model import inference_parameters
 from video_tracking.tracker import (
     _augment_semantic_color_observation,
     _can_seed_previous_string,
-    _semantic_inference_parameters,
     _should_run_scheduled_string_model,
 )
 
@@ -42,7 +42,7 @@ def _group_artifact_stem(group_id: str) -> str:
 
 
 def _yoyo(annotation: dict[str, Any]) -> dict[str, Any] | None:
-    bbox = ((annotation.get("active_yoyo") or {}).get("bbox_pixel") if annotation.get("active_yoyo") else annotation.get("yoyo_bbox_pixel")) or []
+    bbox = annotation["active_yoyo"]["bbox_pixel"]
     if not isinstance(bbox, list) or len(bbox) != 4:
         return None
     values = [float(value) for value in bbox]
@@ -92,7 +92,7 @@ def evaluate_consecutive_checkpoint(
     device = resolve_device(device_name)
     model, checkpoint = load_checkpoint(weights, device)
     inference_scale = float(inference_scale)
-    input_width, input_height, _ = _semantic_inference_parameters(checkpoint["model_config"], inference_scale)
+    input_width, input_height, _ = inference_parameters(checkpoint["model_config"], inference_scale)
     selected_threshold = (
         max(float(checkpoint.get("threshold", 0.5)), STRING_TRACKING_CONFIG.confidence)
         if threshold is None else float(threshold)

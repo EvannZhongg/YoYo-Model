@@ -26,7 +26,7 @@ from PIL import Image
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-ANNOTATION_SCHEMA_VERSION = "agent_yoyo_string_annotation_v5"
+ANNOTATION_SCHEMA_VERSION = "agent_yoyo_string_annotation_v6"
 SAMPLING_SCHEMA_VERSION = "agent_video_sampling_v1"
 DATASET_SCHEMA_VERSION = "yoyo_blank_annotation_dataset_v1"
 HASH_CACHE_SCHEMA_VERSION = "agent_video_sha256_cache_v1"
@@ -828,18 +828,14 @@ def initial_label(record: dict[str, Any], sampling_manifest_sha256: str) -> dict
             "visibility": "uncertain",
             "not_visible_reason": None,
             "trick_orientation": "normal",
-            "presentation_orientation": "unknown",
+            "presentation_orientation": "frontal",
             "bbox_pixel": None,
-            "bbox_2d": None,
             "bbox_review_status": "needs_review",
         },
         "backup_yoyos": [],
         "string_visibility": "partial",
-        "string_polylines_pixel": None,
-        "string_polylines_2d": None,
-        "string_polyline_pixel": None,
-        "string_polyline_2d": None,
-        "string_mask_polygons_pixel": None,
+        "string_polylines_pixel": [],
+        "string_mask_polygons_pixel": [],
         "yoyo_division": "1A",
         "scene_label": "unknown",
         "string_path": {
@@ -1067,9 +1063,9 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     output = (datasets_root / dataset_name).resolve()
     if output.parent != datasets_root.resolve():
         raise ValueError("dataset output escaped datasets root")
-    root_reference = (datasets_root / "1Ayoyo_dataset").resolve()
+    root_reference = (datasets_root / "1Ayoyo_training").resolve()
     if output == root_reference:
-        raise ValueError("this skill never writes or appends directly to datasets/1Ayoyo_dataset")
+        raise ValueError("this skill never writes or appends directly to datasets/1Ayoyo_training")
     if output.exists() and not args.append:
         raise FileExistsError(f"dataset already exists; pass --append for protected incremental addition: {output}")
     review_map_path = (

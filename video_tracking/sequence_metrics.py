@@ -16,8 +16,8 @@ from typing import Any, Iterable
 import numpy as np
 
 
-KNOWN_REVIEW_STATES = {"reviewed", "approved", "confirmed"}
-ORIENTATION_CLASSES = ("horizontal", "normal", "not_applicable")
+from common.annotations import active_known, orientation_target, string_known, valid_bbox
+from common.orientation import TRICK_ORIENTATION_CLASS_ORDER as ORIENTATION_CLASSES, transition_metrics
 
 
 def _load_json(path: Path) -> Any:
@@ -28,16 +28,8 @@ def _load_json(path: Path) -> Any:
 
 
 def _valid_bbox(value: Any) -> list[float] | None:
-    if not isinstance(value, (list, tuple)) or len(value) != 4:
-        return None
-    try:
-        result = [float(item) for item in value]
-    except (TypeError, ValueError):
-        return None
-    if not all(math.isfinite(item) for item in result):
-        return None
-    x1, y1, x2, y2 = result
-    return result if x2 > x1 and y2 > y1 else None
+    bbox = valid_bbox(value)
+    return list(bbox) if bbox else None
 
 
 def _points(value: Any, minimum: int = 2) -> list[list[float]]:
@@ -70,18 +62,7 @@ def _polylines(value: Any) -> list[list[list[float]]]:
 
 
 def annotation_string_polylines(annotation: dict[str, Any]) -> list[list[list[float]]]:
-    lines = _polylines(annotation.get("string_polylines_pixel"))
-    if lines:
-        return lines
-    lines = _polylines(annotation.get("string_polyline_pixel"))
-    if lines:
-        return lines
-    paths = []
-    for path in (annotation.get("string_path") or {}).get("paths") or []:
-        points = _points(path.get("points_pixel"), 2) if isinstance(path, dict) else []
-        if points:
-            paths.append(points)
-    return paths
+    return _polylines(annotation["string_polylines_pixel"])
 
 
 def _prediction_polylines(prediction: dict[str, Any] | None) -> list[list[list[float]]]:
@@ -472,26 +453,11 @@ def _load_snapshot_frames(snapshot_path: Path, group_id: str | None) -> list[dic
 
 
 def _known_targets(annotation: dict[str, Any]) -> tuple[bool, list[float] | None, bool, list[list[list[float]]]]:
-    active_yoyo = annotation.get("active_yoyo") or {}
-    visibility = str(active_yoyo.get("visibility") or "")
-    not_visible_reason = str(active_yoyo.get("not_visible_reason") or "")
-    bbox = _valid_bbox(active_yoyo.get("bbox_pixel"))
-    bbox_state = str(active_yoyo.get("bbox_review_status") or "")
-    if visibility in {"visible", "partial"}:
-        yoyo_known = bbox is not None and bbox_state in KNOWN_REVIEW_STATES
-    elif visibility == "not_visible":
-        yoyo_known = (
-            bbox is None
-            and bbox_state in KNOWN_REVIEW_STATES
-            and not_visible_reason in {"occluded", "out_of_frame", "absent"}
-        )
-    else:
-        yoyo_known = False
+    active = annotation["active_yoyo"]
+    bbox = _valid_bbox(active.get("bbox_pixel"))
     lines = annotation_string_polylines(annotation)
-    string_visibility = str(annotation.get("string_visibility") or "")
-    string_state = str(annotation.get("string_review_status") or annotation.get("review_status") or "")
-    string_known = bool(lines) or (string_visibility == "not_visible" and string_state in KNOWN_REVIEW_STATES)
-    return yoyo_known, bbox, string_known, lines
+    known = string_known(annotation) and (bool(lines) or annotation["string_visibility"] == "not_visible")
+    return active_known(annotation), bbox, known, lines
 
 
 def _orientation_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -515,31 +481,18 @@ def _orientation_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     transition_latencies: list[int] = []
     by_group: dict[str, list[dict[str, Any]]] = {}
     for row in known:
-        by_group.setdefault(str(row.get("source_group") or "default"), []).append(row)
+        by_group.setdefault(row["group_id"], []).append(row)
     for group_rows in by_group.values():
         group_rows.sort(key=lambda row: int(row["frame_index"]))
         targets = [str(row["target_orientation"]) for row in group_rows]
         predictions = [str(row.get("predicted_orientation") or "unknown") for row in group_rows]
-        target_switches += sum(left != right for left, right in zip(targets, targets[1:]))
-        predicted_switches += sum(left != right for left, right in zip(predictions, predictions[1:]))
-        isolated_flips += sum(
-            predictions[index - 1] == predictions[index + 1] != predictions[index]
-            and targets[index - 1] == targets[index] == targets[index + 1]
-            for index in range(1, len(group_rows) - 1)
+        actual, predicted, flips, latencies = transition_metrics(
+            [int(row["frame_index"]) for row in group_rows], targets, predictions
         )
-        transition_indices = [
-            index for index in range(1, len(group_rows)) if targets[index] != targets[index - 1]
-        ]
-        for transition_number, start in enumerate(transition_indices):
-            end = transition_indices[transition_number + 1] if transition_number + 1 < len(transition_indices) else len(group_rows)
-            recovered = next(
-                (index for index in range(start, end) if predictions[index] == targets[start]),
-                None,
-            )
-            if recovered is not None:
-                transition_latencies.append(
-                    int(group_rows[recovered]["frame_index"]) - int(group_rows[start]["frame_index"])
-                )
+        target_switches += actual
+        predicted_switches += predicted
+        isolated_flips += flips
+        transition_latencies.extend(latencies)
 
     valid_recalls = [value for value in recalls.values() if value is not None]
     correct = sum(row.get("predicted_orientation") == row["target_orientation"] for row in known)
@@ -641,6 +594,7 @@ def evaluate_sequence(
         row: dict[str, Any] = {
             "frame_index": item["frame_index"],
             "source_group": item["source_group"],
+            "group_id": item["group_id"],
             "yoyo_known": yoyo_known,
             "target_yoyo": target_bbox,
             "predicted_yoyo": predicted_yoyo,
@@ -655,7 +609,7 @@ def evaluate_sequence(
             ),
             "string_propagation_age_frames": int((prediction.get("string") or {}).get("propagation_age_frames") or 0),
             "bad_case": sorted(str(value) for value in (prediction.get("bad_case") or [])),
-            "target_orientation": (annotation.get("active_yoyo") or {"trick_orientation": annotation.get("trick_orientation")}).get("trick_orientation"),
+            "target_orientation": orientation_target(annotation),
             "predicted_orientation": (prediction.get("trick_orientation") or {}).get("label"),
         }
         if yoyo_known:
@@ -707,7 +661,7 @@ def evaluate_sequence(
             "prediction_samples": prediction_samples,
         }
     result: dict[str, Any] = {
-        "schema_version": "yoyo_consecutive_tracking_metrics_v2",
+        "schema_version": "yoyo_consecutive_tracking_metrics_v3",
         "task": "consecutive_tracking_evaluation",
         "dataset_dir": str(dataset_dir),
         "ground_truth_snapshot": str(snapshot_path) if snapshot_path is not None else None,

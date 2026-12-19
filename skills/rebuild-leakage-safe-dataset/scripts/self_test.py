@@ -18,7 +18,7 @@ def digest(index: int) -> str:
 
 def manifest(assignments: dict[str, list[str]], records: list[tuple[str, str, int]]) -> dict:
     return {
-        "schema_version": "yoyo_multitask_dataset_v6",
+        "schema_version": "yoyo_multitask_dataset_v7",
         "split_policy": {
             "source_groups": assignments,
             "target_sample_ratios": {"train": 0.7, "val": 0.15, "test": 0.15},
@@ -79,7 +79,7 @@ class LeakageSafeRebuildTests(unittest.TestCase):
             label.write_text(
                 json.dumps(
                     {
-                        "schema_version": "agent_yoyo_string_annotation_v5",
+                        "schema_version": "agent_yoyo_string_annotation_v6",
                         "workbench_edits": [{"actor": "reviewer"}] if index == 1 else [],
                     },
                     indent=2,
@@ -125,6 +125,7 @@ class LeakageSafeRebuildTests(unittest.TestCase):
                     "for index,record in enumerate(value['records'],start=1):",
                     " old=protected/'labels'/f'label-{index}.json'",
                     " document=json.loads(old.read_text(encoding='utf-8'))",
+                    " if mode=='mutate': document['workbench_edits'].append({'actor':'unexpected'})",
                     " if mode=='retain': document['dataset_management']={'dataset_id':'unexpected'}",
                     " new=target/old.name",
                     " new.write_text(json.dumps(document,indent=2),encoding='utf-8')",
@@ -285,7 +286,7 @@ class LeakageSafeRebuildTests(unittest.TestCase):
         self.assertTrue(backup.is_dir())
         self.assertTrue(review_snapshot.is_file())
         rebuilt = json.loads(edited_label.read_text(encoding="utf-8"))
-        self.assertEqual(rebuilt["schema_version"], "agent_yoyo_string_annotation_v5")
+        self.assertEqual(rebuilt["schema_version"], "agent_yoyo_string_annotation_v6")
         self.assertNotIn("dataset_management", rebuilt)
         rebound = json.loads(review_map.read_text(encoding="utf-8"))
         review = rebound["datasets"]["dataset"]["samples"]["label-1.json"]

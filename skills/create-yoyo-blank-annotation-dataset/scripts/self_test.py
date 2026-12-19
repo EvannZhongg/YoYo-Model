@@ -82,12 +82,10 @@ def assert_initial_defaults(dataset: Path) -> None:
         assert label["active_yoyo"]["trick_orientation"] == "normal"
         assert label["string_visibility"] == "partial"
         assert label["active_yoyo"]["bbox_pixel"] is None
-        assert label["active_yoyo"]["bbox_2d"] is None
         assert label["active_yoyo"]["bbox_review_status"] == "needs_review"
         assert label["backup_yoyos"] == []
-        assert label["string_polylines_pixel"] is None
-        assert label["string_polylines_2d"] is None
-        assert label["string_mask_polygons_pixel"] is None
+        assert label["string_polylines_pixel"] == []
+        assert label["string_mask_polygons_pixel"] == []
         assert "hands_pixel" not in label
         assert "hands_2d" not in label
         assert label["string_path"]["paths"] == []
@@ -102,7 +100,7 @@ def run() -> None:
         videos.mkdir()
         video = videos / "unicode-测试.avi"
         write_video(video)
-        reference = datasets / "1Ayoyo_dataset"
+        reference = datasets / "1Ayoyo_training"
         write_reference(reference, video, frame_index=20)
         cache = root / "hash_cache.json"
         common = [
@@ -146,10 +144,8 @@ def run() -> None:
         opened = workbench_annotation.open_annotation_dataset(str(first))
         protected_key = opened["samples"][0]["key"]
         workbench_annotation.save_annotation_sample(str(first), protected_key, {
-            "yoyo_visibility": "not_visible",
-            "yoyo_not_visible_reason": "absent",
-            "trick_orientation": "normal",
-            "yoyo_bbox_pixel": None,
+            "active_yoyo": {"visibility": "not_visible", "not_visible_reason": "absent", "trick_orientation": "not_applicable", "presentation_orientation": "unknown", "bbox_pixel": None},
+            "backup_yoyos": [],
             "string_visibility": "not_visible",
             "string_polylines_pixel": [],
             "string_review_status": "reviewed",
@@ -161,9 +157,8 @@ def run() -> None:
         )
         edited_only_key = opened["samples"][1]["key"]
         workbench_annotation.save_annotation_sample(str(first), edited_only_key, {
-            "yoyo_visibility": "uncertain",
-            "trick_orientation": "horizontal",
-            "yoyo_bbox_pixel": None,
+            "active_yoyo": {"visibility": "uncertain", "trick_orientation": "horizontal", "presentation_orientation": "edge_horizontal", "bbox_pixel": None},
+            "backup_yoyos": [],
             "string_visibility": "uncertain",
             "string_polylines_pixel": [],
             "string_review_status": "needs_review",

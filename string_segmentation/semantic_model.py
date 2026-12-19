@@ -490,12 +490,19 @@ def load_checkpoint(path: str | Path, device: str | torch.device = "cpu") -> tup
     return model, checkpoint
 
 
-def is_semantic_checkpoint(path: str | Path) -> bool:
-    try:
-        checkpoint = torch.load(Path(path), map_location="cpu", weights_only=True)
-    except Exception:
-        return False
-    return isinstance(checkpoint, dict) and checkpoint.get("format") in CHECKPOINT_FORMATS
+def inference_parameters(
+    model_config: dict[str, Any],
+    scale_value: float,
+) -> tuple[int, int, float]:
+    scale = float(scale_value)
+    if not 0.5 <= scale <= 2.0:
+        raise ValueError("semantic_inference_scale must be between 0.5 and 2.0")
+    base_width = int(model_config["input_width"])
+    base_height = int(model_config["input_height"])
+    input_width = max(32, int(round(base_width * scale / 16.0)) * 16)
+    input_height = max(32, int(round(base_height * scale / 16.0)) * 16)
+    component_area_scale = (input_width * input_height) / max(1.0, float(base_width * base_height))
+    return input_width, input_height, component_area_scale
 
 
 @torch.inference_mode()

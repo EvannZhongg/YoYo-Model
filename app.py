@@ -12,7 +12,7 @@ import gradio as gr
 from config import BASE_DIR, DETECTION_CONFIG, ORIENTATION_CONFIG, STRING_TRACKING_CONFIG, TRACKING_CONFIG
 from video_tracking.frame_review import append_tracking_frame_review, load_tracking_frame_selection
 from video_tracking.tracker import track_video
-from workbench.commands import workbench_evaluate_v2v3, workbench_train_v2v3
+from workbench.commands import workbench_evaluate, workbench_train
 from workbench.consecutive_annotation import consecutive_annotation_component_kwargs
 from workbench.dataset_annotation import dataset_annotation_component_kwargs
 from workbench.score_annotation import score_annotation_component_kwargs
@@ -175,7 +175,7 @@ def run_video_tracking(
 
 def create_demo():
     gr.set_static_paths(paths=[TRACKING_CONFIG.output_dir])
-    unified_dataset = BASE_DIR / "datasets" / "1Ayoyo_dataset"
+    unified_dataset = BASE_DIR / "datasets" / "1Ayoyo_training"
     with gr.Blocks(title="YoYo Model") as demo:
         gr.Markdown("# YoYo Model")
         with gr.Tabs():
@@ -193,7 +193,7 @@ def create_demo():
                 with gr.Row():
                     training_task = gr.Dropdown(
                         label="Training Task",
-                        choices=["detection", "string_tracking", "orientation"],
+                        choices=["detection", "string_tracking", "orientation_three", "orientation_four"],
                         value="detection",
                     )
                     training_epochs = gr.Number(label="Epochs", value=80, precision=0)
@@ -205,11 +205,11 @@ def create_demo():
                     evaluation_start = gr.Button("Evaluate Run")
                 training_log = gr.Textbox(label="Training / Evaluation Log", lines=14, interactive=False, buttons=["copy"])
                 training_start.click(
-                    workbench_train_v2v3,
+                    workbench_train,
                     [training_dataset, training_project, training_task, training_epochs, training_device],
                     [training_log],
                 )
-                evaluation_start.click(workbench_evaluate_v2v3, [evaluation_run, training_device], [training_log])
+                evaluation_start.click(workbench_evaluate, [evaluation_run, training_device], [training_log])
 
             with gr.Tab("Score Annotation"):
                 gr.HTML(**score_annotation_component_kwargs())

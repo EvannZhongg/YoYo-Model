@@ -13,7 +13,7 @@ from config import STRING_TRACKING_CONFIG, TRACKING_CONFIG
 
 def _document() -> dict:
     return {
-        "schema_version": "agent_yoyo_string_annotation_v5",
+        "schema_version": "agent_yoyo_string_annotation_v6",
         "image_size": [200, 100],
         "active_yoyo": {
             "visibility": "uncertain",
@@ -21,18 +21,14 @@ def _document() -> dict:
             "trick_orientation": "normal",
             "presentation_orientation": "frontal",
             "bbox_pixel": None,
-            "bbox_2d": None,
             "bbox_review_status": "needs_review",
         },
         "backup_yoyos": [],
         "string_visibility": "uncertain",
         "reviewed_at_utc": "2026-01-01T00:00:00+00:00",
         "reviewer": "previous-reviewer",
-        "string_polylines_pixel": None,
-        "string_polylines_2d": None,
-        "string_polyline_pixel": None,
-        "string_polyline_2d": None,
-        "string_mask_polygons_pixel": None,
+        "string_polylines_pixel": [],
+        "string_mask_polygons_pixel": [],
         "string_path": {
             "topology": "uncertain",
             "reconstruction_status": "uncertain",
@@ -72,7 +68,7 @@ class PreannotationTests(unittest.TestCase):
         self.assertEqual(result["string_review_status"], "needs_review")
         self.assertIsNone(result["reviewed_at_utc"])
         self.assertIsNone(result["reviewer"])
-        self.assertEqual(result["string_path"]["paths"][0]["path_id"], "model-line-1")
+        self.assertEqual(result["string_path"]["paths"][0]["path_id"], "line-1")
         self.assertEqual(result["string_path"]["paths"][0]["edges"][0]["evidence"], "inferred")
         self.assertEqual(result["workbench_edits"][-1]["actor"], "workbench-preannotator")
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
@@ -74,3 +75,13 @@ def atomic_write_text(path: Path, payload: str, *, encoding: str = "utf-8") -> N
             os.close(descriptor)
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
+
+
+def link_or_copy(source: Path, target: Path) -> str:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(source, target)
+        return "hardlink"
+    except OSError:
+        shutil.copy2(source, target)
+        return "copy"

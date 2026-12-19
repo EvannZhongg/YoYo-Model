@@ -1,6 +1,6 @@
 # 独立项目命令
 
-使用 `agent_yoyo_string_annotation_v5`。在仓库根目录设置路径，按任务选用命令。新项目抽帧时用 `--separate-context` 将邻帧留作参考，`init` 从采样清单读取来源与图像哈希。
+使用 `agent_yoyo_string_annotation_v6`。在仓库根目录设置路径，按任务选用命令。新项目抽帧时用 `--separate-context` 将邻帧留作参考，`init` 从采样清单读取来源与图像哈希。
 
 ```powershell
 $py = ".\.venv\Scripts\python.exe"
@@ -12,7 +12,7 @@ $tool = "$scripts/annotation_pipeline.py"
 
 ## 标注与复核
 
-`apply` 提交完整可见几何。像素折线自动生成对应路径和 0–999 坐标。已知连接关系时可显式提供 `string_path`，端点只用 `yoyo` 或 `unknown`。遮挡间隙保留在可见折线之外。
+`apply` 提交完整可见几何。像素折线自动生成路径，路径用 `line_index` 引用对应折线。已知连接关系时可显式提供 `string_path`，端点只用 `yoyo` 或 `unknown`。遮挡间隙保留在可见折线之外。
 
 ```json
 {

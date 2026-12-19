@@ -8,7 +8,7 @@ only when its entry has `status: confirmed` and at least three
 
 The aggregate `datasets/1Ayoyo_temporal` keeps:
 
-- canonical images and `agent_yoyo_string_annotation_v5` labels;
+- canonical images and `agent_yoyo_string_annotation_v6` labels;
 - one manifest record per selected frame;
 - source video SHA-256 and frame index provenance;
 - groups containing the selected frames in source order, including gaps;

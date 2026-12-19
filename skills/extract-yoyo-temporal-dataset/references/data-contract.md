@@ -22,7 +22,7 @@ video SHA-256, frame index, and image SHA-256. `sampling_manifest.json` uses
 `agent_video_sampling_v1` and records the command parameters and source
 metadata. No recognition model is used.
 
-Unless overridden, provenance checks read both `datasets/1Ayoyo_dataset` and
+Unless overridden, provenance checks read both `datasets/1Ayoyo_training` and
 `datasets/1Ayoyo_consecutive`; the extractor also understands the unified
 dataset's older manifests whose source hash is stored in the referenced label.
 
@@ -40,9 +40,9 @@ copied into the aggregate dataset.
 
 ## Blank label state
 
-Labels are `agent_yoyo_string_annotation_v5` with provenance, image size/hash,
+Labels are `agent_yoyo_string_annotation_v6` with provenance, image size/hash,
 `sequence_id`, and `group_id` filled in. Geometry is empty; `active_yoyo` is
-initialized as visible with a review-needed null box, `string_visibility` is
+initialized as uncertain with a review-needed null box, `string_visibility` is
 `partial`, `string_review_status` is `unresolved`, and `backup_yoyos` is empty.
 These values are queue defaults, not training truth, and must be reviewed
 before training.

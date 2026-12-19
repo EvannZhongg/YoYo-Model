@@ -37,7 +37,7 @@ orientation:
 
 semantic_string:
   # Single-class MobileNetV3-FPN model for thin strings.
-  dataset_dir: "datasets/1Ayoyo_dataset/string_segmentation"
+  dataset_dir: "datasets/1Ayoyo_training/string_segmentation"
   project: "runs/v2v3"
   run_name: "yoyo_v2v3_semantic_string"
   epochs: 12

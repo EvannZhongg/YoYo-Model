@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from training_v3.orientation_view import _crop_box
+from common.orientation import crop_box
 from video_tracking.rtmpose_backend import WholebodyPrediction, _rtmlib_device, hand_landmarks
 from config import TRACKING_CONFIG
 from video_tracking.tracker import _predict_pose, parse_args
@@ -47,16 +47,10 @@ class TrainingV3Tests(unittest.TestCase):
         )
 
     def test_orientation_crop_uses_only_yoyo_box(self):
-        base = {"yoyo_bbox_pixel": [400, 300, 440, 340]}
-        with_extra_context = {
-            **base,
-            "hands_pixel": {"left": [10, 10], "right": [1900, 1000]},
-            "string_polylines_pixel": [[[0, 0], [1919, 1079]]],
-        }
-        self.assertEqual(_crop_box(base, 1920, 1080), _crop_box(with_extra_context, 1920, 1080))
+        self.assertEqual(crop_box(1920, 1080, (400, 300, 440, 340)), (355, 255, 485, 385))
 
     def test_no_yoyo_orientation_crop_is_deterministic_center_negative(self):
-        self.assertEqual(_crop_box({}, 1000, 800), (388, 288, 612, 512))
+        self.assertEqual(crop_box(1000, 800, None), (388, 288, 612, 512))
 
     def test_hand_landmarks_uses_coco_wholebody_ranges(self):
         points = np.arange(133 * 2, dtype=np.float32).reshape(133, 2)

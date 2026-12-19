@@ -249,7 +249,7 @@ class TrackingConfig:
 @dataclass(frozen=True)
 class SemanticStringConfig:
     dataset_dir: Path = _as_path(
-        _env_or_config("SEMANTIC_STRING_DATASET_DIR", "semantic_string.dataset_dir", "datasets/1Ayoyo_dataset/string_segmentation")
+        _env_or_config("SEMANTIC_STRING_DATASET_DIR", "semantic_string.dataset_dir", "datasets/1Ayoyo_training/string_segmentation")
     )
     project: Path = _as_path(_env_or_config("SEMANTIC_STRING_PROJECT", "semantic_string.project", "runs/v2v3"))
     run_name: str = str(_env_or_config("SEMANTIC_STRING_RUN_NAME", "semantic_string.run_name", "yoyo_v2v3_semantic_string"))

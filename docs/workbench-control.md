@@ -48,7 +48,7 @@ Temporal 的图片与标注预取缓存各保留最多 5 项，重新安装组�
 | `temporal.list/open/load/save/review/group-review` | Temporal 帧编辑、复核与组确认 |
 | `score.list/load/save/delete` | 计分会话查询、恢复、保存与删除 |
 
-保存样本的参数为 `dataset_path`、`sample_key`、`edit_json`。`edit_json` 是页面使用的编辑对象，含 `active_yoyo`、`backup_yoyos`、`string_visibility`、`string_polylines_pixel`、`string_review_status` 和 `reviewer`。保存会执行相同的几何和标签校验、记录编辑来源，并使该样本原有复核状态失效。复核参数为 `dataset_path`、`sample_key`、`reviewer`、`confirmed`。
+保存样本的参数为 `dataset_path`、`sample_key`、`edit_json`。`edit_json` 是页面使用的编辑对象，含 `active_yoyo`、`backup_yoyos`、`string_visibility`、`string_polylines_pixel`、`string_review_status` 和 `reviewer`。`edit_json` 必须显式提供主球、备用球数组、绳线可见性、像素折线数组和绳线审核状态。没有备用球或折线时传 `[]`。保存会执行相同的几何和标签校验、记录编辑来源，并使该样本原有复核状态失效。复核参数为 `dataset_path`、`sample_key`、`reviewer`、`confirmed`。
 
 CLI 读写持久化业务状态，页面重新打开数据集或恢复会话后读取更新。编辑同一对象时先保存页面中的修改，再调用 CLI。训练、评估与视频追踪可直接使用 README 中已有的 `cli.training`、`cli.tracking` 命令。
 

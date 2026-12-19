@@ -45,7 +45,6 @@ def _yoyo_record(
         "trick_orientation": orientation,
         "presentation_orientation": presentation,
         "bbox_pixel": bbox,
-        "bbox_2d": None,
         "bbox_review_status": "needs_review",
     }
 
@@ -60,10 +59,6 @@ def _orientation_fields(prediction: dict[str, Any] | None) -> tuple[str, str]:
     if trick == "not_applicable":
         return trick, "unknown"
     return trick, presentation if presentation in {"frontal", "edge_vertical"} else "frontal"
-
-
-def _image_path(label_path: Path, labels_root: Path, images_root: Path, document: dict[str, Any]) -> Path:
-    return base._resolve_source_image(label_path, labels_root, images_root, document)
 
 
 def _read_image(path: Path) -> Any:
@@ -141,47 +136,16 @@ def _draft_document(
     polylines = (string or {}).get("polylines") or ([] if string is None else ([string["points"]] if string.get("points") else []))
     result = dict(document)
     result.pop("preannotation", None)
-    result["active_yoyo"] = active
-    result["backup_yoyos"] = backups
-    result["string_visibility"] = "partial" if polylines else "uncertain"
-    result["string_polylines_pixel"] = polylines
+    result["active_yoyo"] = base._normalize_yoyo_record(active, width, height)
+    result["backup_yoyos"] = [base._normalize_yoyo_record(item, width, height) for item in backups]
+    lines = [[base._point(point, width, height) for point in line] for line in polylines if len(line) >= 2]
+    result["string_visibility"] = "partial" if lines else "uncertain"
+    base.set_string_geometry(result, lines, inferred=True)
     result["string_review_status"] = "needs_review"
     result["review_status"] = "needs_review"
     result["reviewed_at_utc"] = None
     result["reviewer"] = None
     result["updated_at_utc"] = _now()
-    # Reuse the canonical editor's normalizer to derive all coordinate fields.
-    normalized_active = base._normalize_yoyo_record(active, width, height)
-    normalized_backups = [base._normalize_yoyo_record(item, width, height, default_orientation="horizontal") for item in backups]
-    result["active_yoyo"] = normalized_active
-    result["backup_yoyos"] = normalized_backups
-    result["string_polylines_pixel"] = [[base._point(point, width, height) for point in line] for line in polylines]
-    result["string_polylines_pixel"] = [line for line in result["string_polylines_pixel"] if len(line) >= 2]
-    result["string_polylines_2d"] = [base._to_2d(line, width, height) for line in result["string_polylines_pixel"]]
-    result["string_polyline_pixel"] = result["string_polylines_pixel"][0] if result["string_polylines_pixel"] else None
-    result["string_polyline_2d"] = result["string_polylines_2d"][0] if result["string_polylines_2d"] else None
-    result["string_mask_polygons_pixel"] = None
-    string_path = result.get("string_path")
-    if isinstance(string_path, dict):
-        string_path = dict(string_path)
-        string_path["paths"] = [
-            {
-                "path_id": f"model-line-{index + 1}",
-                "start_anchor": "unknown",
-                "end_anchor": "unknown",
-                "points_pixel": line,
-                "points_2d": result["string_polylines_2d"][index],
-                "edges": [
-                    {"from": point_index, "to": point_index + 1, "evidence": "inferred", "confidence": 0.0}
-                    for point_index in range(len(line) - 1)
-                ],
-            }
-            for index, line in enumerate(result["string_polylines_pixel"])
-        ]
-        if not result["string_polylines_pixel"]:
-            string_path["topology"] = "uncertain"
-            string_path["reconstruction_status"] = "not_applicable"
-        result["string_path"] = string_path
     quality = result.get("quality")
     if isinstance(quality, dict):
         quality = dict(quality)
@@ -228,7 +192,7 @@ def preannotate_dataset(dataset_path: str | Path, device: str | None = None) -> 
     for label_path in labels:
         try:
             document = base._read_document(label_path)
-            image_path = _image_path(label_path, labels_root, images_root, document)
+            image_path = base.image_for_label(label_path, labels_root, images_root)
             image = _read_image(image_path)
             if image is None:
                 raise ValueError(f"could not read image: {image_path}")

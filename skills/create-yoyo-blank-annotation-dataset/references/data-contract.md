@@ -9,18 +9,18 @@ image filename and uses the `.json` suffix.
 New datasets use `manifest.json` schema `yoyo_blank_annotation_dataset_v1`.
 Incremental append is allowed only when that schema is present and
 `dataset_id` matches the dataset directory name. Never append to
-`datasets/1Ayoyo_dataset`.
+`datasets/1Ayoyo_training`.
 
 ## Labels
 
-Each label uses `agent_yoyo_string_annotation_v5` and records source-video
+Each label uses `agent_yoyo_string_annotation_v6` and records source-video
 hash, source group, frame index, timestamp, sequence, image hash/size, and the
 sampling-manifest hash.
 
 Geometry is empty: boxes, polylines, masks, and paths must contain no data.
 Initialize the manual queue with an `active_yoyo` record containing
 `visibility=uncertain`, `not_visible_reason=null`, `trick_orientation=normal`,
-`presentation_orientation=unknown`, `bbox_pixel=null`, `bbox_2d=null`, and
+`presentation_orientation=frontal`, `bbox_pixel=null`, and
 `bbox_review_status=needs_review`; initialize `backup_yoyos` to an empty list.
 Set `string_visibility=partial` and `string_review_status=unresolved`.
 Quality history and reviews start empty;
@@ -36,7 +36,7 @@ same batch by:
 2. exact encoded-image SHA-256; or
 3. perceptual hash at or below `--perceptual-hamming-threshold`.
 
-The reference set always includes `datasets/1Ayoyo_dataset`, the target during
+The reference set always includes `datasets/1Ayoyo_training`, the target during
 append, and earlier datasets created by this skill. Add more with repeated
 `--exclude-dataset`.
 

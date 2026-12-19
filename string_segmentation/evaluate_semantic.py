@@ -15,35 +15,17 @@ import numpy as np
 from torch.utils.data import DataLoader
 
 from common.files import sha256_file
+from training_v3.evaluate import _check_dataset_manifest
 from config import SEMANTIC_STRING_CONFIG, TRACKING_CONFIG
 from string_segmentation.device import resolve_device
 from string_segmentation.semantic_metrics import collect_probabilities, metrics_at_threshold, remove_small_components
 from string_segmentation.semantic_model import (
     ReviewedStringDataset,
     hysteresis_mask,
+    inference_parameters,
     letterbox,
     load_checkpoint,
 )
-
-
-def _check_dataset_manifest(
-    checkpoint_manifest_hash: str,
-    current_manifest_hash: str,
-    allow_dataset_mismatch: bool,
-) -> tuple[bool, str]:
-    matches = not checkpoint_manifest_hash or checkpoint_manifest_hash == current_manifest_hash
-    if matches:
-        return True, ""
-    warning = (
-        "Dataset manifest differs from the checkpoint training manifest. Metrics are valid only as an "
-        "explicit cross-model comparison on this exact evaluation dataset, not as the checkpoint's native test result."
-    )
-    if not allow_dataset_mismatch:
-        raise RuntimeError(
-            "Dataset manifest differs from the checkpoint training manifest; refusing evaluation unless "
-            "--allow-dataset-mismatch is explicitly provided"
-        )
-    return False, warning
 
 
 def _artifact_suffix(
@@ -160,10 +142,7 @@ def evaluate(
         warnings.warn(mismatch_warning, RuntimeWarning, stacklevel=2)
     config = checkpoint["model_config"]
     inference_scale = float(inference_scale)
-    if not 0.5 <= inference_scale <= 2.0:
-        raise ValueError("inference_scale must be between 0.5 and 2.0")
-    input_width = max(32, int(round(int(config["input_width"]) * inference_scale / 16.0)) * 16)
-    input_height = max(32, int(round(int(config["input_height"]) * inference_scale / 16.0)) * 16)
+    input_width, input_height, _ = inference_parameters(config, inference_scale)
     dataset = ReviewedStringDataset(
         dataset_dir,
         split,

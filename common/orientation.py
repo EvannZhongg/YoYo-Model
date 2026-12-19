@@ -39,3 +39,41 @@ def to_trick_probabilities(
 def validate_orientation_names(names: dict[int, str]) -> str:
     """Validate model names and return ``three`` or ``four`` variant."""
     return orientation_variant(frozenset(names.values()))
+
+
+def crop_box(width: int, height: int, bbox: tuple[float, float, float, float] | None) -> tuple[int, int, int, int]:
+    if bbox is None:
+        # Reviewed not-applicable frames may not contain a visible yoyo.
+        side = float(min(width, height)) * 0.28
+        center_x, center_y = width / 2.0, height / 2.0
+    else:
+        x1, y1, x2, y2 = bbox
+        center_x, center_y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        span = max(x2 - x1, y2 - y1)
+        side = min(float(min(width, height)), max(span * 3.0, min(width, height) * 0.12))
+    left = max(0.0, min(center_x - side / 2.0, width - side))
+    top = max(0.0, min(center_y - side / 2.0, height - side))
+    return int(round(left)), int(round(top)), int(round(left + side)), int(round(top + side))
+
+
+def transition_metrics(frames: list[int], targets: list[str], predictions: list[str]) -> tuple[int, int, int, list[int]]:
+    """Count switches, isolated flips and recovery delays within contiguous reviewed frames."""
+    target_changes = predicted_changes = flips = 0
+    latencies = []
+    pending = None
+    for i in range(1, len(frames)):
+        if frames[i] != frames[i - 1] + 1:
+            pending = None
+            continue
+        if targets[i] != targets[i - 1]:
+            target_changes += 1
+            pending = frames[i]
+        predicted_changes += int(predictions[i] != predictions[i - 1])
+        if pending is not None and predictions[i] == targets[i]:
+            latencies.append(frames[i] - pending)
+            pending = None
+        if (i >= 2 and frames[i - 2] == frames[i] - 2
+                and targets[i - 2] == targets[i - 1] == targets[i]
+                and predictions[i - 2] == predictions[i] != predictions[i - 1]):
+            flips += 1
+    return target_changes, predicted_changes, flips, latencies

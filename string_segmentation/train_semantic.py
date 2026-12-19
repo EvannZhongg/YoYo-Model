@@ -16,6 +16,7 @@ import torch
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from common.files import sha256_file
+from training_v3.run_manifest import initialization_lineage
 from config import SEMANTIC_STRING_CONFIG, TRACKING_CONFIG
 from string_segmentation.device import resolve_device
 from string_segmentation.semantic_metrics import (
@@ -28,6 +29,7 @@ from string_segmentation.semantic_metrics import (
 from string_segmentation.semantic_model import (
     ReviewedStringDataset,
     build_string_model,
+    inference_parameters,
     focal_dice_loss,
     load_dataset_manifest,
     load_checkpoint,
@@ -65,44 +67,6 @@ def _loader(
         pin_memory=torch.cuda.is_available(),
         persistent_workers=workers > 0,
     )
-
-
-def _initialization_lineage(
-    initial_weights: Path | None,
-    current_groups: dict[str, set[str]],
-) -> dict[str, Any]:
-    if initial_weights is None:
-        return {
-            "kind": "foundation_or_scratch",
-            "parent_run_manifest": "",
-            "evaluation_source_overlap": {"val": [], "test": []},
-            "promotion_eligible": True,
-        }
-
-    parent_manifest_path = initial_weights.resolve().parent.parent / "run_manifest.json"
-    parent = (
-        json.loads(parent_manifest_path.read_text(encoding="utf-8"))
-        if parent_manifest_path.exists() else {}
-    )
-    parent_train = set((parent.get("source_groups") or {}).get("train") or [])
-    if not parent_train:
-        return {
-            "kind": "unversioned_checkpoint",
-            "parent_run_manifest": str(parent_manifest_path) if parent_manifest_path.exists() else "",
-            "evaluation_source_overlap": {"val": [], "test": []},
-            "promotion_eligible": False,
-        }
-
-    overlap = {
-        split: sorted(parent_train & current_groups.get(split, set()))
-        for split in ("val", "test")
-    }
-    return {
-        "kind": "versioned_run",
-        "parent_run_manifest": str(parent_manifest_path),
-        "evaluation_source_overlap": overlap,
-        "promotion_eligible": not any(overlap.values()),
-    }
 
 
 def _scheduled_hard_negative_weight(base_weight: float, epoch: int, warmup_epochs: int) -> float:
@@ -260,10 +224,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     if args.input_width % 16 or args.input_height % 16:
         raise ValueError("Semantic input width and height must be divisible by 16")
     validation_scale = float(args.validation_inference_scale)
-    if not 0.5 <= validation_scale <= 2.0:
-        raise ValueError("validation-inference-scale must be between 0.5 and 2.0")
-    validation_width = max(32, int(round(args.input_width * validation_scale / 16)) * 16)
-    validation_height = max(32, int(round(args.input_height * validation_scale / 16)) * 16)
+    validation_width, validation_height, _ = inference_parameters(vars(args), validation_scale)
     dataset_dir = Path(args.dataset_dir)
     dataset_manifest_path = dataset_dir / "manifest.json"
     manifest = load_dataset_manifest(dataset_dir)
@@ -354,7 +315,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         initialization = {
             "mode": "warm_start",
             "weights": str(initial_weights_path.resolve()),
-            "weights_sha256": sha256_file(initial_weights_path),
             "checkpoint_epoch": int(initial_checkpoint.get("epoch", 0)),
             "dataset_manifest_sha256": str(initial_checkpoint.get("dataset_manifest_sha256", "")),
         }
@@ -364,7 +324,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             base_channels=args.base_channels,
             pretrained_backbone=args.pretrained_backbone,
         ).to(device)
-    initialization["lineage"] = _initialization_lineage(initial_weights_path, groups)
+    lineage = initialization_lineage(initial_weights_path, groups)
     if args.architecture == "mobilenet_v3_fpn":
         backbone_parameters = list(model.encoder.parameters())
         backbone_parameter_ids = {id(parameter) for parameter in backbone_parameters}
@@ -536,6 +496,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "dataset_counts": counts,
         "source_groups": {name: sorted(values) for name, values in groups.items()},
         "initialization": initialization,
+        "initialization_lineage": lineage,
         "parameters": {
             "epochs": int(args.epochs),
             "batch": int(args.batch),
@@ -592,12 +553,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "promotion": {
             "status": (
                 "candidate"
-                if initialization["lineage"]["promotion_eligible"]
+                if lineage["promotion_eligible"]
                 else "ineligible_source_overlap_or_unversioned_parent"
             ),
             "rule": (
                 "Promote best.pt only after untouched-test evaluation and a same-protocol comparison against the current production model."
-                if initialization["lineage"]["promotion_eligible"]
+                if lineage["promotion_eligible"]
                 else "Do not promote: warm-start lineage does not preserve independent evaluation sources."
             ),
         },
@@ -613,7 +574,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     result = train(parse_args())
-    document = json.dumps(result, ensure_ascii=False, indent=2)
+    document = json.dumps({"run_dir": result["run_dir"], "best": result["artifacts"]["best"]}, ensure_ascii=False, indent=2)
     encoding = sys.stdout.encoding or "utf-8"
     print(document.encode(encoding, errors="backslashreplace").decode(encoding))
     return 0

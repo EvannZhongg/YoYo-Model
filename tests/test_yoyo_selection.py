@@ -3,11 +3,11 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from string_segmentation.semantic_model import inference_parameters
 from video_tracking.tracker import (
     _assign_tracker_ids,
     _carry_preferred_track_id,
     _pick_yoyo,
-    _semantic_inference_parameters,
 )
 
 
@@ -158,14 +158,14 @@ class YoyoSelectionTests(unittest.TestCase):
         self.assertEqual(candidate["tracker_track_id"], 19)
 
     def test_semantic_inference_scale_preserves_stride_and_area_filter(self):
-        width, height, area_scale = _semantic_inference_parameters(
+        width, height, area_scale = inference_parameters(
             {"input_width": 960, "input_height": 544},
             2.0,
         )
         self.assertEqual((width, height), (1920, 1088))
         self.assertEqual(area_scale, 4.0)
         with self.assertRaisesRegex(ValueError, "between 0.5 and 2.0"):
-            _semantic_inference_parameters({"input_width": 960, "input_height": 544}, 2.5)
+            inference_parameters({"input_width": 960, "input_height": 544}, 2.5)
 
 
 if __name__ == "__main__":

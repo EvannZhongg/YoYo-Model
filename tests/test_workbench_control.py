@@ -115,6 +115,7 @@ class WorkbenchControlTests(unittest.TestCase):
                         "visibility": "visible", "trick_orientation": "normal",
                         "presentation_orientation": "frontal", "bbox_pixel": [100, 50, 140, 90],
                     },
+                    "backup_yoyos": [],
                     "string_visibility": "not_visible",
                     "string_polylines_pixel": [],
                     "string_review_status": "reviewed",

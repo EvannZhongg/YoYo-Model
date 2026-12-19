@@ -5,11 +5,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import random
 import shutil
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -17,18 +17,18 @@ from typing import Any, Iterable
 import cv2
 import numpy as np
 import yaml
-from PIL import Image
 
-from common.files import sha256_file
+from common.files import link_or_copy, sha256_file
 from config import BASE_DIR
+from common.annotations import (
+    ANNOTATION_SCHEMA_VERSION, VALID_YOYO_VISIBILITY, VALID_YOYO_NOT_VISIBLE_REASONS,
+    active_known, approved_scopes, image_for_label, valid_bbox, yoyo_known, string_known,
+)
+from common.orientation import TRICK_ORIENTATION_CLASS_ORDER, PRESENTATION_TO_TRICK
 
-
-SCHEMA_VERSION = "yoyo_multitask_dataset_v6"
-ANNOTATION_SCHEMA_VERSION = "agent_yoyo_string_annotation_v5"
-SOURCE_POLICY = "quality_approved; image_sha256_deduplicated; source_group_isolated; annotation_schema_v5"
-VALID_ORIENTATIONS = ("normal", "horizontal", "not_applicable")
-VALID_YOYO_VISIBILITY = {"visible", "partial", "not_visible", "uncertain"}
-VALID_YOYO_NOT_VISIBLE_REASONS = {"occluded", "out_of_frame", "absent"}
+SCHEMA_VERSION = "yoyo_multitask_dataset_v7"
+SOURCE_POLICY = "quality_approved; image_sha256_deduplicated; source_group_isolated; annotation_schema_v6"
+VALID_ORIENTATIONS = TRICK_ORIENTATION_CLASS_ORDER
 VALID_STRING_VISIBILITY = {"visible", "partial", "not_visible"}
 SPLITS = ("train", "val", "test")
 EXCLUDED_ANNOTATION_DIRS = {"score_annotations"}
@@ -48,69 +48,19 @@ class Sample:
 
     @property
     def orientation(self) -> str:
-        return str(_active_yoyo(self.annotation).get("trick_orientation") or "")
+        return self.annotation["active_yoyo"]["trick_orientation"]
 
     @property
     def has_yoyo(self) -> bool:
-        return (
-            str(_active_yoyo(self.annotation).get("visibility")) in {"visible", "partial"}
-            and _valid_bbox(_active_yoyo(self.annotation).get("bbox_pixel")) is not None
-        )
+        return self.yoyo_known and self.annotation["active_yoyo"]["visibility"] in {"visible", "partial"}
 
-    @property
+    @cached_property
     def yoyo_known(self) -> bool:
-        return str(_active_yoyo(self.annotation).get("visibility")) != "uncertain"
+        return active_known(self.annotation)
 
     @property
     def has_string(self) -> bool:
         return str(self.annotation.get("string_visibility")) in {"visible", "partial"}
-
-
-def _valid_bbox(value: Any) -> tuple[float, float, float, float] | None:
-    if not isinstance(value, (list, tuple)) or len(value) != 4:
-        return None
-    x1, y1, x2, y2 = (float(item) for item in value)
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return x1, y1, x2, y2
-
-
-def _active_yoyo(annotation: dict[str, Any]) -> dict[str, Any]:
-    value = annotation.get("active_yoyo")
-    if isinstance(value, dict):
-        return value
-    return {
-        "visibility": annotation.get("visibility"),
-        "not_visible_reason": annotation.get("yoyo_not_visible_reason"),
-        "trick_orientation": annotation.get("trick_orientation"),
-        "presentation_orientation": annotation.get("presentation_orientation"),
-        "bbox_pixel": annotation.get("yoyo_bbox_pixel"),
-    }
-
-
-def _approved_scopes(annotation: dict[str, Any]) -> set[str]:
-    scopes: set[str] = set()
-    for review in (annotation.get("quality") or {}).get("reviews") or []:
-        if str(review.get("decision", "")).lower() == "approve":
-            scopes.update(str(value) for value in review.get("review_scope") or [])
-    return scopes
-
-
-def _resolve_image(label_path: Path, dataset_root: Path, annotation: dict[str, Any]) -> Path | None:
-    source = str(annotation.get("source_image") or "").strip()
-    if source:
-        candidate = Path(source)
-        candidates = [candidate] if candidate.is_absolute() else [label_path.parent / candidate, dataset_root / candidate]
-        for value in candidates:
-            resolved = value.resolve()
-            if resolved.is_file():
-                return resolved
-    relative = label_path.relative_to(dataset_root / "labels")
-    for suffix in (".jpg", ".jpeg", ".png", ".webp"):
-        candidate = dataset_root / "images" / relative.with_suffix(suffix)
-        if candidate.is_file():
-            return candidate.resolve()
-    return None
 
 
 def _load_samples(source_roots: Iterable[Path]) -> tuple[list[Sample], list[dict[str, str]]]:
@@ -118,8 +68,6 @@ def _load_samples(source_roots: Iterable[Path]) -> tuple[list[Sample], list[dict
     excluded: list[dict[str, str]] = []
     for root in source_roots:
         root = root.resolve()
-        if root.name == "video_v1":
-            raise ValueError("video_v1 is explicitly forbidden in the fresh training pipeline")
         labels_root = root / "labels"
         if not labels_root.is_dir():
             raise FileNotFoundError(f"labels directory not found: {labels_root}")
@@ -130,13 +78,16 @@ def _load_samples(source_roots: Iterable[Path]) -> tuple[list[Sample], list[dict
                 excluded.append({"label": str(label_path), "reason": f"invalid_json: {exc}"})
                 continue
             group = str(annotation.get("source_group") or "").strip()
-            active_yoyo = _active_yoyo(annotation)
+            active_yoyo = annotation.get("active_yoyo")
+            if not isinstance(active_yoyo, dict) or not isinstance(annotation.get("backup_yoyos"), list):
+                excluded.append({"label": str(label_path), "reason": "invalid_yoyo_records"})
+                continue
             orientation = str(active_yoyo.get("trick_orientation") or "").strip()
             yoyo_visibility = str(active_yoyo.get("visibility") or "").strip()
             yoyo_not_visible_reason = str(active_yoyo.get("not_visible_reason") or "").strip()
             string_visibility = str(annotation.get("string_visibility") or "").strip()
-            yoyo_bbox = _valid_bbox(active_yoyo.get("bbox_pixel"))
-            scopes = _approved_scopes(annotation)
+            yoyo_bbox = valid_bbox(active_yoyo.get("bbox_pixel"))
+            scopes = approved_scopes(annotation)
             reason = ""
             if annotation.get("schema_version") != ANNOTATION_SCHEMA_VERSION:
                 reason = f"unsupported_schema_version={annotation.get('schema_version')}"
@@ -146,6 +97,8 @@ def _load_samples(source_roots: Iterable[Path]) -> tuple[list[Sample], list[dict
                 reason = "missing_source_group"
             elif orientation not in VALID_ORIENTATIONS:
                 reason = f"invalid_trick_orientation={orientation}"
+            elif PRESENTATION_TO_TRICK.get(active_yoyo.get("presentation_orientation")) != orientation:
+                reason = "invalid_presentation_orientation"
             elif yoyo_visibility not in VALID_YOYO_VISIBILITY:
                 reason = f"invalid_yoyo_visibility={yoyo_visibility}"
             elif yoyo_visibility == "not_visible" and yoyo_not_visible_reason not in VALID_YOYO_NOT_VISIBLE_REASONS:
@@ -156,21 +109,22 @@ def _load_samples(source_roots: Iterable[Path]) -> tuple[list[Sample], list[dict
                 reason = f"yoyo_visibility={yoyo_visibility}_without_bbox"
             elif yoyo_visibility == "not_visible" and yoyo_bbox is not None:
                 reason = "not_visible_yoyo_with_bbox"
-            elif str(annotation.get("string_review_status", "")).lower() not in {"approved", "reviewed"}:
-                reason = f"string_review_status={annotation.get('string_review_status')}"
             elif string_visibility not in VALID_STRING_VISIBILITY:
                 reason = f"invalid_string_visibility={string_visibility}"
+            elif not string_known(annotation):
+                reason = "missing_review_or_geometry"
             elif "visible_geometry" not in scopes:
                 reason = "missing_visible_geometry_quality_approval"
             elif yoyo_visibility in {"visible", "partial"} and "yoyo_bbox" not in scopes:
                 reason = "missing_yoyo_bbox_quality_approval"
-            image_path = _resolve_image(label_path, root, annotation)
-            if not reason and image_path is None:
-                reason = "source_image_missing"
             if reason:
                 excluded.append({"label": str(label_path), "reason": reason})
                 continue
-            assert image_path is not None
+            try:
+                image_path = image_for_label(label_path, labels_root, root / "images")
+            except FileNotFoundError:
+                excluded.append({"label": str(label_path), "reason": "source_image_missing"})
+                continue
             image_digest = sha256_file(image_path)
             declared_digest = str(annotation.get("image_sha256") or "").strip()
             if declared_digest and declared_digest != image_digest:
@@ -320,16 +274,6 @@ def _load_frozen_split_assignment(manifest_path: Path) -> tuple[dict[str, str], 
     return assignment, sha256_file(manifest_path)
 
 
-def _link_or_copy(source: Path, target: Path) -> str:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(source, target)
-        return "hardlink"
-    except OSError:
-        shutil.copy2(source, target)
-        return "copy"
-
-
 def _safe_name(value: str) -> str:
     return "".join(char if char.isalnum() or char in "-_." else "-" for char in value).strip("-_") or "unknown"
 
@@ -350,9 +294,9 @@ def _backup_bboxes(annotation: dict[str, Any]) -> list[tuple[float, float, float
             continue
         if str(item.get("visibility") or "") not in {"visible", "partial"}:
             continue
-        if str(item.get("bbox_review_status") or "") not in {"reviewed", "approved"}:
+        if not yoyo_known(item):
             continue
-        bbox = _valid_bbox(item.get("bbox_pixel"))
+        bbox = valid_bbox(item.get("bbox_pixel"))
         if bbox is not None:
             result.append(bbox)
     return result
@@ -365,7 +309,7 @@ def _detection_lines(
     """Serialize active and optionally selected backup boxes as YOLO rows."""
     width, height = (int(value) for value in sample.annotation["image_size"])
     boxes: list[tuple[float, float, float, float]] = []
-    active = _valid_bbox(_active_yoyo(sample.annotation).get("bbox_pixel"))
+    active = valid_bbox(sample.annotation["active_yoyo"]["bbox_pixel"]) if sample.has_yoyo else None
     if active is not None:
         boxes.append(active)
     if include_backup:
@@ -453,14 +397,13 @@ def build_training_dataset(
     include_backup_yoyos: bool = False,
 ) -> dict[str, Any]:
     roots = sorted({Path(value).resolve() for value in source_roots}, key=lambda path: path.name)
+    if any(root.is_relative_to(output_dir.resolve()) for root in roots):
+        raise ValueError("Training sources must be outside the output directory")
     if not roots:
         raise ValueError("At least one annotation source is required")
     forbidden = [root for root in roots if root.name in EXCLUDED_ANNOTATION_DIRS]
     if forbidden:
         raise ValueError(f"Task-specific annotation stores cannot be training sources: {forbidden}")
-    missing_labels = [root for root in roots if not (root / "labels").is_dir()]
-    if missing_labels:
-        raise FileNotFoundError(f"labels directory not found for annotation sources: {missing_labels}")
     if val_ratio <= 0 or test_ratio <= 0 or val_ratio + test_ratio >= 1:
         raise ValueError("val_ratio and test_ratio must be positive and sum to less than 1")
     samples, excluded = _load_samples(roots)
@@ -510,13 +453,11 @@ def build_training_dataset(
     canonical_root = output_dir / "canonical"
     detection_root = output_dir / "detection"
     string_root = output_dir / "string_segmentation"
-    orientation_root = output_dir / "orientation"
     transfer_modes: Counter[str] = Counter()
     counts: dict[str, Counter[str]] = {split: Counter() for split in SPLITS}
     overall_distribution: Counter[str] = Counter()
     source_distribution: dict[str, Counter[str]] = defaultdict(Counter)
     records: list[dict[str, Any]] = []
-    orientation_train_images: dict[str, list[Path]] = defaultdict(list)
     for sample in samples:
         split = assignment[sample.source_group]
         relative = _relative_stem(sample)
@@ -525,45 +466,29 @@ def build_training_dataset(
         canonical_label = canonical_root / "labels" / relative.with_suffix(".json")
         detection_image = detection_root / "images" / split / relative.with_suffix(extension)
         string_image = string_root / "images" / split / relative.with_suffix(extension)
-        orientation_name = f"{_safe_name(sample.source_group)}__{relative.name}{extension}"
-        orientation_image = orientation_root / split / sample.orientation / orientation_name
-        transfer_modes[f"canonical_{_link_or_copy(sample.image_path, canonical_image)}"] += 1
-        transfer_modes[f"task_{_link_or_copy(canonical_image, string_image)}"] += 1
-        if sample.yoyo_known:
-            transfer_modes[f"task_{_link_or_copy(canonical_image, detection_image)}"] += 1
-            transfer_modes[f"task_{_link_or_copy(canonical_image, orientation_image)}"] += 1
-            if split == "train":
-                orientation_train_images[sample.orientation].append(orientation_image)
+        include_backup_for_sample = sample.label_path in backup_training_keys
+        detection_known = sample.yoyo_known or include_backup_for_sample
+        transfer_modes[f"canonical_{link_or_copy(sample.image_path, canonical_image)}"] += 1
+        transfer_modes[f"task_{link_or_copy(canonical_image, string_image)}"] += 1
+        if detection_known:
+            transfer_modes[f"task_{link_or_copy(canonical_image, detection_image)}"] += 1
         canonical_label.parent.mkdir(parents=True, exist_ok=True)
-        canonical_annotation = dict(sample.annotation)
+        canonical_annotation = dict(sample.annotation, source_image=canonical_image.relative_to(canonical_root).as_posix())
         canonical_label.write_text(json.dumps(canonical_annotation, ensure_ascii=False, indent=2), encoding="utf-8")
         detection_label = detection_root / "labels" / split / relative.with_suffix(".txt")
         string_label = string_root / "labels" / split / relative.with_suffix(".txt")
         string_label.parent.mkdir(parents=True, exist_ok=True)
-        include_backup_for_sample = include_backup_yoyos and sample.label_path in backup_training_keys
-        if sample.yoyo_known or include_backup_for_sample:
+        if detection_known:
             detection_label.parent.mkdir(parents=True, exist_ok=True)
             detection_lines, backup_count = _detection_lines(sample, include_backup_for_sample)
             detection_label.write_text(detection_lines, encoding="utf-8")
         else:
             backup_count = 0
         string_label.write_text(_string_lines(sample, line_width_px), encoding="utf-8")
-        counts[split]["samples"] += 1
-        counts[split][f"orientation:{sample.orientation}"] += int(sample.yoyo_known)
-        counts[split]["detection_samples"] += int(sample.yoyo_known)
-        counts[split]["backup_detection_boxes"] += backup_count
-        counts[split]["orientation_samples"] += int(sample.yoyo_known)
-        counts[split]["yoyo_positive"] += int(sample.has_yoyo)
-        counts[split]["yoyo_negative"] += int(sample.yoyo_known and not sample.has_yoyo)
-        counts[split]["yoyo_ignored"] += int(not sample.yoyo_known)
-        counts[split]["string_positive"] += int(sample.has_string)
-        counts[split]["string_negative"] += int(not sample.has_string)
-        counts[split][f"string_visibility:{sample.annotation['string_visibility']}"] += 1
-        counts[split][f"source_dataset:{sample.dataset}"] += 1
         distribution_values = {
             "samples": 1,
             f"orientation:{sample.orientation}": int(sample.yoyo_known),
-            "detection_samples": int(sample.yoyo_known),
+            "detection_samples": int(detection_known),
             "orientation_samples": int(sample.yoyo_known),
             "yoyo_positive": int(sample.has_yoyo),
             "yoyo_negative": int(sample.yoyo_known and not sample.has_yoyo),
@@ -572,6 +497,9 @@ def build_training_dataset(
             "string_negative": int(not sample.has_string),
             f"string_visibility:{sample.annotation['string_visibility']}": 1,
         }
+        counts[split].update(distribution_values)
+        counts[split]["backup_detection_boxes"] += backup_count
+        counts[split][f"source_dataset:{sample.dataset}"] += 1
         overall_distribution.update(distribution_values)
         source_distribution[sample.dataset].update(distribution_values)
         records.append(
@@ -585,30 +513,18 @@ def build_training_dataset(
                 "source_group": sample.source_group,
                 "split": split,
                 "trick_orientation": sample.orientation,
-                "presentation_orientation": str(
-                    _active_yoyo(sample.annotation).get("presentation_orientation")
-                    or {"normal": "frontal", "horizontal": "edge_horizontal"}.get(sample.orientation, "unknown")
-                ),
+                "presentation_orientation": sample.annotation["active_yoyo"]["presentation_orientation"],
                 "yoyo_positive": sample.has_yoyo,
                 "backup_yoyo_count": len(_backup_bboxes(sample.annotation)),
                 "backup_yoyos_used_for_detection": backup_count,
                 "yoyo_negative": sample.yoyo_known and not sample.has_yoyo,
                 "yoyo_ignored": not sample.yoyo_known,
-                "yoyo_visibility": str(_active_yoyo(sample.annotation).get("visibility")),
-                "yoyo_not_visible_reason": str(_active_yoyo(sample.annotation).get("not_visible_reason") or ""),
+                "yoyo_visibility": str(sample.annotation["active_yoyo"].get("visibility")),
+                "yoyo_not_visible_reason": str(sample.annotation["active_yoyo"].get("not_visible_reason") or ""),
                 "string_positive": sample.has_string,
                 "string_visibility": str(sample.annotation["string_visibility"]),
             }
         )
-    orientation_train_counts = {name: len(paths) for name, paths in sorted(orientation_train_images.items())}
-    orientation_balance_target = max(orientation_train_counts.values())
-    orientation_repeat_count = 0
-    for orientation, paths in sorted(orientation_train_images.items()):
-        for repeat_index in range(orientation_balance_target - len(paths)):
-            source = paths[repeat_index % len(paths)]
-            target = source.with_name(f"{source.stem}__repeat_{repeat_index + 1:03d}{source.suffix}")
-            transfer_modes[f"orientation_balance_{_link_or_copy(source, target)}"] += 1
-            orientation_repeat_count += 1
     detection_yaml = _write_yaml(detection_root, "yoyo")
     string_yaml = _write_yaml(string_root, "string")
     source_groups = {split: sorted(group for group, value in assignment.items() if value == split) for split in SPLITS}
@@ -666,18 +582,6 @@ def build_training_dataset(
         "tasks": {
             "detection": {"data": str(detection_yaml), "classes": ["yoyo"]},
             "string_segmentation": {"data": str(string_yaml), "classes": ["string"]},
-            "orientation": {
-                "data": str(orientation_root),
-                "classes": list(VALID_ORIENTATIONS),
-                "train_balance": {
-                    "strategy": "repeat_minority_samples_with_runtime_augmentation",
-                    "original_counts": orientation_train_counts,
-                    "target_per_class": orientation_balance_target,
-                    "repeated_image_count": orientation_repeat_count,
-                    "balanced_train_count": orientation_balance_target * len(VALID_ORIENTATIONS),
-                    "val_and_test_unchanged": True,
-                },
-            },
         },
         "counts": {split: dict(sorted(value.items())) for split, value in counts.items()},
         "distributions": {
@@ -710,9 +614,6 @@ def build_training_dataset(
     }
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    with (canonical_root / "index.jsonl").open("w", encoding="utf-8") as file:
-        for record in records:
-            file.write(json.dumps(record, ensure_ascii=False) + "\n")
     from training_v3.semantic_view import write_semantic_view_manifest
 
     write_semantic_view_manifest(output_dir)
@@ -722,7 +623,7 @@ def build_training_dataset(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build the unified multitask dataset from all non-score annotation exports.")
     parser.add_argument("--source", action="append", default=[], help="Annotation root; repeat to override automatic annotations/ discovery.")
-    parser.add_argument("--output-dir", default=str(BASE_DIR / "datasets" / "1Ayoyo_dataset"))
+    parser.add_argument("--output-dir", default=str(BASE_DIR / "datasets" / "1Ayoyo_training"))
     parser.add_argument("--seed", type=int, default=20260726)
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--test-ratio", type=float, default=0.15)

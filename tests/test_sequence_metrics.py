@@ -122,6 +122,15 @@ class SequenceMetricsTests(unittest.TestCase):
         self.assertEqual(result["yoyo"]["temporal"]["track_id_switch_count"], 2)
         self.assertEqual(result["string"]["temporal"]["mean_recovery_latency_frames"], 1.0)
 
+    def test_unreviewed_gap_interrupts_orientation_transitions(self):
+        from common.orientation import transition_metrics
+
+        self.assertEqual(
+            transition_metrics([1, 3, 4], ["normal", "horizontal", "horizontal"],
+                               ["normal", "horizontal", "horizontal"]),
+            (0, 0, 0, []),
+        )
+
     def test_unknown_string_negative_is_excluded(self):
         with tempfile.TemporaryDirectory() as directory:
             dataset, predictions = self._dataset(Path(directory))
@@ -171,6 +180,7 @@ class SequenceMetricsTests(unittest.TestCase):
             absent_path.write_text(json.dumps(absent), encoding="utf-8")
             result = evaluate_sequence(dataset, predictions)
         self.assertEqual(result["excluded_unknown"]["yoyo"], 1)
+        self.assertEqual(result["excluded_unknown"]["orientation"], 1)
         self.assertEqual(result["yoyo"]["presence"]["known_frames"], 3)
         self.assertEqual(result["yoyo"]["presence"]["fp"], 1)
 
@@ -182,6 +192,7 @@ class SequenceMetricsTests(unittest.TestCase):
             data["active_yoyo"] = {
                 "visibility": "visible",
                 "bbox_pixel": [10, 10, 20, 20],
+                "trick_orientation": "normal",
                 "bbox_review_status": "reviewed",
             }
             label.write_text(json.dumps(data), encoding="utf-8")
@@ -213,6 +224,7 @@ class SequenceMetricsTests(unittest.TestCase):
                         "visibility": "visible",
                         "bbox_review_status": "reviewed",
                         "bbox_pixel": [x, 10, x + 10, 20],
+                        "trick_orientation": "normal",
                     },
                     "string_visibility": "not_visible",
                     "string_review_status": "reviewed",

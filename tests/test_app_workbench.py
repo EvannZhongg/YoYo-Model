@@ -6,8 +6,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from app import create_demo, run_video_tracking
-from config import SEMANTIC_STRING_CONFIG, STRING_TRACKING_CONFIG, TRACKING_CONFIG
-from workbench.commands import workbench_evaluate_v2v3, workbench_train_v2v3
+from config import STRING_TRACKING_CONFIG, TRACKING_CONFIG
+from workbench.commands import workbench_evaluate, workbench_train
 from workbench.score_annotation import (
     ANCHOR_SOURCES,
     EXCLUSION_REASONS,
@@ -350,12 +350,12 @@ class UnifiedWorkbenchTests(unittest.TestCase):
             dataset = Path(directory) / "dataset"
             dataset.mkdir()
             (dataset / "manifest.json").write_text('{"dataset_id":"dataset-123"}', encoding="utf-8")
-            result = workbench_train_v2v3(str(dataset), str(Path(directory) / "runs"), "orientation", 3, "cpu")
-
-        self.assertEqual(result, "ok")
-        args = run_command.call_args.args[0]
-        self.assertIn("yoyo_orientation.train", args)
-        self.assertEqual(Path(args[args.index("--view-manifest") + 1]).parent.name, "orientation_roi")
+            for variant in ("three", "four"):
+                result = workbench_train(str(dataset), str(Path(directory) / "runs"), f"orientation_{variant}", 3, "cpu")
+                self.assertEqual(result, "ok")
+                args = run_command.call_args.args[0]
+                self.assertIn("cli.training.train_orientation", args)
+                self.assertEqual(Path(args[args.index("--view-manifest") + 1]).parent.name, f"orientation_roi_{variant}")
 
     @patch("workbench.commands._run_workbench_command", return_value="ok")
     def test_string_training_uses_canonical_string_view(self, run_command):
@@ -363,23 +363,15 @@ class UnifiedWorkbenchTests(unittest.TestCase):
             dataset = Path(directory) / "dataset"
             dataset.mkdir()
             (dataset / "manifest.json").write_text('{"dataset_id":"dataset-123"}', encoding="utf-8")
-            result = workbench_train_v2v3(str(dataset), str(Path(directory) / "runs"), "string_tracking", 5, "cpu")
+            result = workbench_train(str(dataset), str(Path(directory) / "runs"), "string_tracking", 5, "cpu")
 
         self.assertEqual(result, "ok")
         args = run_command.call_args.args[0]
-        self.assertIn("string_tracking.train", args)
+        self.assertIn("cli.training.train_string", args)
         self.assertEqual(args[args.index("--name") + 1], "dataset-123_semantic_string")
         self.assertEqual(Path(args[args.index("--dataset-dir") + 1]).name, "string_segmentation")
-        self.assertEqual(args[args.index("--architecture") + 1], SEMANTIC_STRING_CONFIG.architecture)
-        self.assertEqual(
-            float(args[args.index("--hard-negative-weight") + 1]),
-            SEMANTIC_STRING_CONFIG.hard_negative_weight,
-        )
-        self.assertEqual(
-            int(args[args.index("--freeze-backbone-epochs") + 1]),
-            SEMANTIC_STRING_CONFIG.freeze_backbone_epochs,
-        )
-        self.assertIn("--pretrained-backbone", args)
+        self.assertEqual(args[args.index("--epochs") + 1], "5")
+        self.assertEqual(args[args.index("--device") + 1], "cpu")
 
     @patch("workbench.commands._run_workbench_command", return_value="ok")
     def test_evaluation_uses_manifest_task_evaluator(self, run_command):
@@ -387,12 +379,13 @@ class UnifiedWorkbenchTests(unittest.TestCase):
             run = Path(directory) / "run"
             run.mkdir()
             for task, evaluator in (
-                ("orientation", "yoyo_orientation.evaluate"),
+                ("orientation", "cli.training.evaluate"),
+                ("detection", "cli.training.evaluate"),
                 ("binary_semantic_segmentation", "cli.training.evaluate"),
             ):
                 with self.subTest(task=task):
                     (run / "run_manifest.json").write_text(json.dumps({"task": task}), encoding="utf-8")
-                    self.assertEqual(workbench_evaluate_v2v3(str(run), "cpu"), "ok")
+                    self.assertEqual(workbench_evaluate(str(run), "cpu"), "ok")
                     self.assertEqual(run_command.call_args.args[0][:3], ["-m", evaluator, str(run)])
 
     def test_tracking_gallery_uses_frame_index(self):

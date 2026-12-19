@@ -13,7 +13,7 @@ def build_orientation_view(
     dataset_dir: Path,
     clear: bool = False,
     include_backup_yoyos_train: bool = False,
-    output_name: str = "orientation_roi",
+    output_name: str = "orientation_roi_three",
 ) -> dict[str, Any]:
     return _build_orientation_view(
         dataset_dir,

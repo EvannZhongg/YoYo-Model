@@ -12,8 +12,8 @@
 
 | 组件 | 当前事实 | 对未来方案的含义 |
 | --- | --- | --- |
-| 感知训练 | `training_v3/prepare_dataset.py` 生成 `yoyo_multitask_dataset_v6`，包含悠悠球、细绳和方向任务；按 `source_group` 隔离并记录 manifest/hash | 可作为上游感知基线，不能直接产生元素序列 |
-| 稀疏图像集 | `datasets/1Ayoyo_dataset` 约 722 个样本、147 个来源组 | 适合检测/分割，不足以监督连续边界 |
+| 感知训练 | `training_v3/prepare_dataset.py` 生成 `yoyo_multitask_dataset_v7`，包含悠悠球、细绳和方向任务；按 `source_group` 隔离并记录 manifest/hash | 可作为上游感知基线，不能直接产生元素序列 |
+| 稀疏图像集 | `datasets/1Ayoyo_training` 约 722 个样本、147 个来源组 | 适合检测/分割，不足以监督连续边界 |
 | 连续集 | `datasets/1Ayoyo_consecutive` 约 856 帧、7 个来源组 | 可验证跟踪和时序指标，不等于完整表演语料 |
 | Tracker | `video_tracking/tracker.py` 可输出悠悠球框、字符串几何、方向及质量信息 | 需要封装为版本化序列，并区分模型预测与人工真值 |
 | 评分标注 | `workbench/score_annotation.py` 校验 `yoyo_score_annotation_v2`；每条事件含 evidence 起止、anchor、帧索引和 `score_delta` | 每条 evidence 区间都是真实 Element/Event；可直接作为第一版边界和评分监督 |

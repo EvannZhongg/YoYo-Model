@@ -11,8 +11,10 @@ from typing import Any
 
 import numpy as np
 
+from config import TRACKING_CONFIG
+
 from string_segmentation.semantic_model import (
-    is_semantic_checkpoint,
+    inference_parameters,
     load_checkpoint,
     predict_prepared_probability,
     prepare_letterboxed_input,
@@ -25,8 +27,6 @@ class StringRecognizer:
         import torch
 
         path = Path(weights).resolve()
-        if not path.is_file() or not is_semantic_checkpoint(path):
-            raise ValueError(f"Unsupported string checkpoint: {path}")
         self.model, self.checkpoint = load_checkpoint(path, torch.device(device))
         self.device = torch.device(device)
         self.weights = path
@@ -38,12 +38,11 @@ class StringRecognizer:
         yoyo: dict[str, Any] | None = None,
         wrists: list[dict[str, Any]] | None = None,
         confidence: float | None = None,
-        max_components: int = 32,
+        max_components: int = TRACKING_CONFIG.string_max_components,
     ) -> dict[str, Any] | None:
         config = self.checkpoint["model_config"]
-        tensor, meta = prepare_letterboxed_input(
-            frame, int(config["input_width"]), int(config["input_height"]), self.device
-        )
+        width, height, _ = inference_parameters(config, TRACKING_CONFIG.string_inference_scale)
+        tensor, meta = prepare_letterboxed_input(frame, width, height, self.device)
         probability = predict_prepared_probability(self.model, tensor)
         threshold = max(float(self.checkpoint.get("threshold", 0.5)), float(confidence or 0.0))
         return semantic_mask_observation(

@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from common.files import file_revision, read_json_object, sha256_file
+from common.annotations import image_for_label
+from common.files import file_revision, link_or_copy, read_json_object, sha256_file
 
-IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 APPROVAL_SCOPES = ("visible_geometry", "yoyo_bbox", "trick_orientation")
 REVIEW_SCHEMA_VERSION = "yoyo_dataset_review_v3"
 
@@ -21,23 +20,6 @@ REVIEW_SCHEMA_VERSION = "yoyo_dataset_review_v3"
 def write_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def resolve_image(canonical_root: Path, label_path: Path, annotation: dict[str, Any]) -> Path:
-    source = str(annotation.get("source_image") or "").strip()
-    if source:
-        candidate = Path(source)
-        candidates = [candidate] if candidate.is_absolute() else [label_path.parent / candidate, canonical_root / candidate]
-        for value in candidates:
-            resolved = value.resolve()
-            if resolved.is_file():
-                return resolved
-    relative = label_path.relative_to(canonical_root / "labels")
-    for suffix in IMAGE_SUFFIXES:
-        candidate = canonical_root / "images" / relative.with_suffix(suffix)
-        if candidate.is_file():
-            return candidate.resolve()
-    raise FileNotFoundError(f"image not found for label: {label_path}")
 
 
 def validate_sample_key(raw_key: str) -> Path:
@@ -151,7 +133,7 @@ def export_reviewed(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError(f"review label revision mismatch: {normalized_key}")
 
             annotation = read_json_object(label_path)
-            image_path = resolve_image(canonical_root, label_path, annotation)
+            image_path = image_for_label(label_path, canonical_root / "labels", canonical_root / "images")
             image_digest = sha256_file(image_path)
             declared_image_digest = str(annotation.get("image_sha256") or "").lower()
             if image_digest != declared_image_digest:
@@ -159,14 +141,7 @@ def export_reviewed(args: argparse.Namespace) -> dict[str, Any]:
 
             target_image = staging / "images" / relative.with_suffix(image_path.suffix.lower())
             target_label = staging / "labels" / relative
-            target_image.parent.mkdir(parents=True, exist_ok=True)
-            target_label.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(image_path, target_image)
-                image_materialization = "hardlink"
-            except OSError:
-                shutil.copy2(image_path, target_image)
-                image_materialization = "copy"
+            image_materialization = link_or_copy(image_path, target_image)
 
             exported = approved_annotation(
                 annotation,

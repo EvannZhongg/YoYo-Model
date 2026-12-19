@@ -32,7 +32,7 @@ and an updated `manifest.json`, `sampling_manifest.json`, and
 to the target. When a review map is supplied, existing single-frame review
 bindings for promoted frames are copied under the aggregate dataset key; group
 confirmation is a promotion gate, not annotation truth. Target labels retain only the canonical
-`agent_yoyo_string_annotation_v5` fields and frame-level provenance.
+`agent_yoyo_string_annotation_v6` fields and frame-level provenance.
 
 The script writes a backup-free staging directory and publishes with exclusive
 file creation. If any validation or copy fails, the target is left unchanged.

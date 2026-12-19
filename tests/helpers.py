@@ -23,10 +23,14 @@ def make_annotation_dataset(root: Path, name: str = "review_set") -> tuple[Path,
                 "image_size": [400, 200],
                 "source_group": group,
                 "frame_index": 12,
-                "visibility": "visible",
-                "trick_orientation": "normal",
-                "presentation_orientation": "frontal",
-                "yoyo_bbox_pixel": [100, 50, 140, 90],
+                "active_yoyo": {
+                    "visibility": "visible",
+                    "trick_orientation": "normal",
+                    "presentation_orientation": "frontal",
+                    "bbox_pixel": [100, 50, 140, 90],
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "partial",
                 "string_polylines_pixel": [[[10, 20], [30, 40]]],
                 "string_review_status": "unresolved",
@@ -38,8 +42,8 @@ def make_annotation_dataset(root: Path, name: str = "review_set") -> tuple[Path,
     return dataset, f"{group}/frame-001.json"
 
 
-def make_consecutive_dataset(root: Path, frame_count: int = 4) -> tuple[Path, list[str]]:
-    dataset = root / "sequence-set"
+def make_consecutive_dataset(root: Path, frame_count: int = 4, *, name: str = "sequence-set") -> tuple[Path, list[str]]:
+    dataset = root / name
     group = "video-a"
     keys = []
     frames = []
@@ -61,10 +65,14 @@ def make_consecutive_dataset(root: Path, frame_count: int = 4) -> tuple[Path, li
                     "image_size": [200, 100],
                     "source_group": group,
                     "frame_index": frame_index,
-                    "visibility": "visible",
-                    "trick_orientation": "normal",
-                    "presentation_orientation": "frontal",
-                    "yoyo_bbox_pixel": [10, 10, 30, 30],
+                    "active_yoyo": {
+                        "visibility": "visible",
+                        "trick_orientation": "normal",
+                        "presentation_orientation": "frontal",
+                        "bbox_pixel": [10, 10, 30, 30],
+                        "bbox_review_status": "reviewed",
+                    },
+                    "backup_yoyos": [],
                     "string_visibility": "partial",
                     "string_polylines_pixel": [[[5, 5], [25, 25]]],
                     "string_review_status": "unresolved",

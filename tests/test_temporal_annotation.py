@@ -10,7 +10,7 @@ from workbench.temporal_annotation import (
     temporal_annotation_component_kwargs,
     list_temporal_annotation_datasets,
     open_temporal_annotation_dataset,
-    set_temporal_group_selection,
+    save_temporal_annotation_sample,
     set_temporal_group_reviewed,
 )
 
@@ -49,17 +49,8 @@ class TemporalAnnotationWorkbenchTests(unittest.TestCase):
             root = Path(directory)
             temporal, _ = make_consecutive_dataset(root)
             mark_temporal(temporal)
-            ordinary, _ = make_consecutive_dataset(root / "ordinary")
-            ordinary.rename(root / "ordinary-sequence")
-            aggregate, _ = make_consecutive_dataset(root / "aggregate")
-            aggregate.rename(root / "1Ayoyo_temporal")
-            group_metadata = json.loads(
-                (root / "1Ayoyo_temporal" / "consecutive_groups.json").read_text(encoding="utf-8")
-            )
-            group_metadata["dataset_id"] = "1Ayoyo_temporal"
-            (root / "1Ayoyo_temporal" / "consecutive_groups.json").write_text(
-                json.dumps(group_metadata), encoding="utf-8"
-            )
+            make_consecutive_dataset(root, name="ordinary-sequence")
+            make_consecutive_dataset(root, name="1Ayoyo_temporal")
             with patch("workbench.dataset_annotation.DATASETS_DIR", root):
                 listed = list_temporal_annotation_datasets()
             self.assertEqual(
@@ -81,15 +72,15 @@ class TemporalAnnotationWorkbenchTests(unittest.TestCase):
                 self.assertEqual(opened["dataset_type"], "temporal")
                 self.assertEqual(opened["groups"][0]["review_progress"], 0.0)
                 keys = [sample["key"] for sample in opened["samples"]]
-                selected = set_temporal_group_selection(
-                    str(dataset), "video-a--run-10-13", [keys[0], keys[2], keys[3]]
-                )
-                self.assertEqual(selected["groups"][0]["selected_frame_indices"], [10, 12, 13])
                 for key in (keys[0], keys[2], keys[3]):
                     set_annotation_sample_reviewed(str(dataset), key, "tester", True)
                 reviewed = set_temporal_group_reviewed(
                     str(dataset), "video-a--run-10-13", "tester", True
                 )
+                doc = json.loads((dataset / "canonical" / "labels" / keys[0]).read_bytes())
+                save_temporal_annotation_sample(str(dataset), keys[0], doc)
+                refreshed = open_temporal_annotation_dataset(str(dataset))
+                self.assertEqual(refreshed["temporal_reviewed_group_count"], 0)
             self.assertEqual(reviewed["groups"][0]["review_progress"], 0.75)
             self.assertEqual(reviewed["groups"][0]["selected_sample_keys"], [keys[0], keys[2], keys[3]])
             self.assertEqual(reviewed["temporal_reviewed_group_count"], 1)
@@ -103,17 +94,13 @@ class TemporalAnnotationWorkbenchTests(unittest.TestCase):
                 patch("workbench.dataset_annotation.DATASETS_DIR", root),
                 patch("workbench.dataset_annotation.REVIEW_MAP_PATH", root / "review.json"),
             ):
-                set_temporal_group_selection(
-                    str(dataset), "video-a--run-10-13", [keys[0], keys[1], keys[2]]
-                )
                 with self.assertRaisesRegex(ValueError, "人工核验"):
                     set_temporal_group_reviewed(str(dataset), "video-a--run-10-13", "tester", True)
 
     def test_aggregate_temporal_dataset_accepts_non_contiguous_groups(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            dataset, keys = make_consecutive_dataset(root)
-            dataset.rename(root / "1Ayoyo_temporal")
+            dataset, keys = make_consecutive_dataset(root, name="1Ayoyo_temporal")
             metadata_path = root / "1Ayoyo_temporal" / "consecutive_groups.json"
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             metadata["dataset_id"] = "1Ayoyo_temporal"
@@ -122,6 +109,10 @@ class TemporalAnnotationWorkbenchTests(unittest.TestCase):
             metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
             with patch("workbench.dataset_annotation.DATASETS_DIR", root):
                 opened = open_temporal_annotation_dataset(str(root / "1Ayoyo_temporal"))
+                with patch("workbench.dataset_annotation.REVIEW_MAP_PATH", root / "review.json"):
+                    doc = json.loads((metadata_path.parent / "canonical" / "labels" / keys[0]).read_bytes())
+                    saved = save_temporal_annotation_sample(str(metadata_path.parent), keys[0], doc, True)
+                    self.assertEqual(saved["propagated_sample_keys"], keys[2:])
             self.assertEqual(opened["groups"][0]["frame_count"], 3)
 
     def test_group_confirmation_selects_reviewed_frames_automatically(self):

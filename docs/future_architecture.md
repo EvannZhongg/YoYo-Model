@@ -59,7 +59,7 @@ Orientation: normal / horizontal / not_applicable / unknown 及概率
 Quality: occluded、blur、edge_clipped、out_of_frame、unknown 等状态
 ```
 
-建议使用独立的 `motion_sequence_v1` 序列文件，不改造现有 `agent_yoyo_string_annotation_v5` 图像标签。每个视频或片段至少保存：
+建议使用独立的 `motion_sequence_v1` 序列文件，不改造现有 `agent_yoyo_string_annotation_v6` 图像标签。每个视频或片段至少保存：
 
 ```json
 {

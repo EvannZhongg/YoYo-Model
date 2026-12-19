@@ -5,12 +5,12 @@ from pathlib import Path
 
 from PIL import Image
 
+from training_v3.run_manifest import json_value
 from common.files import sha256_file
 from training_v3.evaluate import (
     _artifact_suffix,
     _check_dataset_manifest,
     _detection_recall_from_confusion,
-    _json_value,
 )
 from training_v3.prepare_dataset import ANNOTATION_SCHEMA_VERSION, SOURCE_POLICY, build_training_dataset, discover_annotation_sources
 from training_v3.orientation_four import build_orientation_view
@@ -24,12 +24,17 @@ def _annotation(group: str, orientation: str, image_name: str, image_sha256: str
         "image_size": [64, 48],
         "source_group": group,
         "video_id": group,
-        "visibility": "visible",
-        "yoyo_bbox_pixel": [40, 20, 50, 32],
+        "active_yoyo": {
+            "visibility": "visible",
+            "trick_orientation": orientation,
+            "presentation_orientation": {"normal": "frontal", "horizontal": "edge_horizontal", "not_applicable": "unknown"}[orientation],
+            "bbox_pixel": [40, 20, 50, 32],
+            "bbox_review_status": "reviewed",
+        },
+        "backup_yoyos": [],
         "string_visibility": "visible",
         "string_polylines_pixel": [[[8, 10], [30, 20], [45, 25]]],
         "string_review_status": "approved",
-        "trick_orientation": orientation,
         "quality": {
             "reviews": [
                 {"decision": "approve", "review_scope": ["visible_geometry", "yoyo_bbox"]},
@@ -45,7 +50,7 @@ class FreshTrainingDatasetTests(unittest.TestCase):
             def tolist(self):
                 return [[4, 1], [2, 3]]
 
-        self.assertEqual(_json_value(ArrayValue()), [[4, 1], [2, 3]])
+        self.assertEqual(json_value(ArrayValue()), [[4, 1], [2, 3]])
 
     def _write_source(self, root: Path, groups: list[str], source_tint: int = 120) -> None:
         for group_index, group in enumerate(groups):
@@ -87,7 +92,7 @@ class FreshTrainingDatasetTests(unittest.TestCase):
             self.assertEqual(first["source_inventory"]["NYPC1A"]["labels_discovered"], 9)
             self.assertEqual(first["source_inventory"]["world_final"]["samples_included"], 9)
             self.assertEqual(first["split_policy"]["leakage"]["source_group_overlap_count"], 0)
-            self.assertEqual(first["schema_version"], "yoyo_multitask_dataset_v6")
+            self.assertEqual(first["schema_version"], "yoyo_multitask_dataset_v7")
             self.assertTrue(all("string_visibility" in record for record in first["records"]))
             group_sets = [set(first["split_policy"]["source_groups"][split]) for split in ("train", "val", "test")]
             self.assertFalse(group_sets[0] & group_sets[1])
@@ -104,7 +109,7 @@ class FreshTrainingDatasetTests(unittest.TestCase):
                 annotation = json.loads(label.read_text(encoding="utf-8"))
                 self.assertEqual(annotation["schema_version"], ANNOTATION_SCHEMA_VERSION)
                 self.assertNotIn("dataset_management", annotation)
-            self.assertEqual(len((output / "canonical" / "index.jsonl").read_text(encoding="utf-8").splitlines()), 18)
+            self.assertEqual(len(first["records"]), 18)
             self.assertTrue((output / "detection" / "data.yaml").is_file())
             self.assertTrue((output / "string_segmentation" / "data.yaml").is_file())
             semantic_manifest = json.loads((output / "string_segmentation" / "manifest.json").read_text(encoding="utf-8"))
@@ -112,18 +117,36 @@ class FreshTrainingDatasetTests(unittest.TestCase):
             self.assertEqual(semantic_manifest["counts"]["train"]["total"], first["counts"]["train"]["samples"])
             self.assertEqual(len(list((output / "detection" / "labels").rglob("*.txt"))), 18)
             self.assertEqual(len(list((output / "string_segmentation" / "labels").rglob("*.txt"))), 18)
-            orientation = first["tasks"]["orientation"]
-            self.assertEqual(orientation["train_balance"]["original_counts"], {"horizontal": 4, "normal": 4, "not_applicable": 4})
-            self.assertEqual(orientation["train_balance"]["repeated_image_count"], 0)
-            self.assertEqual(len(list((output / "orientation").rglob("*.jpg"))), 18)
+            from training_v3.orientation_three import build_orientation_view as build_three
+            three = build_three(output)
+            self.assertEqual(len(three["classes"]), 3)
             roi = build_orientation_view(output)
             self.assertFalse(roi["input_dependencies"]["string_geometry"])
             self.assertEqual(roi["counts"]["test"]["total"], first["counts"]["test"]["samples"])
             self.assertTrue(all(Path(record["image"]).is_file() for record in roi["records"]))
-            for split in ("train", "val", "test"):
-                class_dirs = sorted(path.name for path in (output / "orientation" / split).iterdir() if path.is_dir())
-                self.assertEqual(class_dirs, ["horizontal", "normal", "not_applicable"])
-                self.assertTrue(all(not any(path.is_dir() for path in (output / "orientation" / split / name).iterdir()) for name in class_dirs))
+            self.assertEqual(len(roi["classes"]), 4)
+            self.assertNotEqual(roi["data"], three["data"])
+            self.assertEqual(roi["source_groups"], three["source_groups"])
+            self.assertEqual([r["image_sha256"] for r in roi["records"]],
+                             [r["image_sha256"] for r in three["records"]])
+
+    def test_backup_only_training_pairs_have_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            source = base / "source"
+            self._write_source(source, list("abcdef"))
+            for label in (source / "labels").rglob("sample_0.json"):
+                data = json.loads(label.read_bytes())
+                data["backup_yoyos"] = [dict(data["active_yoyo"])]
+                data["active_yoyo"]["visibility"] = "uncertain"
+                label.write_text(json.dumps(data), encoding="utf-8")
+            out = base / "output"
+            manifest = build_training_dataset([source], out, include_backup_yoyos=True)
+            self.assertGreater(manifest["backup_yoyo_training"]["selected_frame_count"], 0)
+            for label in (out / "detection/labels/train").rglob("*.txt"):
+                image = out / "detection/images/train" / label.parent.name / label.with_suffix(".jpg").name
+                self.assertTrue(image.is_file())
+                self.assertEqual(len(label.read_text().splitlines()), 1)
 
     def test_orientation_view_can_add_backup_yoyos_to_train_only(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -165,9 +188,9 @@ class FreshTrainingDatasetTests(unittest.TestCase):
             self._write_source(source, ["a", "b", "c"])
             label = source / "labels" / "a" / "sample_0.json"
             annotation = json.loads(label.read_text(encoding="utf-8"))
-            annotation["visibility"] = "uncertain"
-            annotation["yoyo_bbox_pixel"] = None
-            annotation["bbox_review_status"] = "needs_review"
+            annotation["active_yoyo"]["visibility"] = "uncertain"
+            annotation["active_yoyo"]["bbox_pixel"] = None
+            annotation["active_yoyo"]["bbox_review_status"] = "needs_review"
             label.write_text(json.dumps(annotation), encoding="utf-8")
 
             manifest = build_training_dataset([source], base / "output", seed=7)
@@ -177,7 +200,7 @@ class FreshTrainingDatasetTests(unittest.TestCase):
             relative = Path(record["canonical_label"]).relative_to(base / "output" / "canonical" / "labels")
             split = record["split"]
             self.assertFalse((base / "output" / "detection" / "labels" / split / relative.with_suffix(".txt")).exists())
-            self.assertFalse(any((base / "output" / "orientation" / split / "normal").glob("a__sample_0*")))
+            self.assertNotIn(record["image_sha256"], {r["source_image_sha256"] for r in build_orientation_view(base / "output")["records"]})
 
     def test_backup_yoyos_are_added_once_per_train_source_group_when_enabled(self):
         with tempfile.TemporaryDirectory() as directory:

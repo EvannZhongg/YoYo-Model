@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from common.files import sha256_file
+from training_v3.run_manifest import metric_summary
 from config import BASE_DIR, DETECTION_CONFIG, ORIENTATION_CONFIG, STRING_TRACKING_CONFIG
 
 
@@ -17,44 +18,6 @@ def _resolve(value: str | Path | None, base_dir: Path) -> Path | None:
         return None
     path = Path(str(value))
     return path if path.is_absolute() else base_dir / path
-
-
-def _metric_summary(metrics: dict[str, Any]) -> dict[str, Any]:
-    values = metrics.get("metrics") if isinstance(metrics.get("metrics"), dict) else metrics
-    result: dict[str, Any] = {}
-    if "map50" in values:
-        result.update({"map50": values.get("map50"), "map50_95": values.get("map50_95")})
-    if isinstance(values.get("seg"), dict):
-        result.update({"mask_map50": values["seg"].get("map50"), "mask_map50_95": values["seg"].get("map50_95")})
-    if isinstance(values.get("pixel"), dict):
-        result["pixel_dice"] = values["pixel"].get("dice")
-    if isinstance(values.get("tolerant"), dict):
-        result["tolerant_f1"] = values["tolerant"].get("f1")
-    if isinstance(values.get("image_presence"), dict):
-        result["image_presence_f1"] = values["image_presence"].get("f1")
-    if "negative_mean_false_positive_pixels" in values:
-        result["negative_mean_false_positive_pixels"] = values.get("negative_mean_false_positive_pixels")
-    ultralytics_keys = {
-        "metrics/precision(B)": "box_precision",
-        "metrics/recall(B)": "box_recall",
-        "metrics/mAP50(B)": "map50",
-        "metrics/mAP50-95(B)": "map50_95",
-        "metrics/precision(M)": "mask_precision",
-        "metrics/recall(M)": "mask_recall",
-        "metrics/mAP50(M)": "mask_map50",
-        "metrics/mAP50-95(M)": "mask_map50_95",
-        "metrics/accuracy_top1": "top1_accuracy",
-        "metrics/accuracy_top5": "top5_accuracy",
-    }
-    for source, target in ultralytics_keys.items():
-        if source in values:
-            result[target] = values[source]
-    if "macro_recall" in values:
-        result["macro_recall"] = values["macro_recall"]
-    if "per_class_recall" in values:
-        result["per_class_recall"] = values["per_class_recall"]
-    result["split"] = metrics.get("split")
-    return {key: value for key, value in result.items() if value is not None}
 
 
 def build_registry(
@@ -74,7 +37,6 @@ def build_registry(
     default_orientation = ORIENTATION_CONFIG.weights_path.resolve()
     entries: list[dict[str, Any]] = []
     represented_weights: set[Path] = set()
-    metric_names = ("test_metrics_current.json", "test_metrics.json", "test_segmentation_metrics.json", "test_semantic_metrics.json")
     for manifest_path in sorted(runs_dir.rglob("run_manifest.json")):
         run_dir = manifest_path.parent
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -89,7 +51,8 @@ def build_registry(
             if include_hashes and dataset_manifest and dataset_manifest.exists()
             else ""
         )
-        metrics_path = next((run_dir / name for name in metric_names if (run_dir / name).exists()), None)
+        filename = "test_semantic_metrics_v2.json" if manifest.get("task") == "binary_semantic_segmentation" else "test_metrics.json"
+        metrics_path = run_dir / filename if (run_dir / filename).is_file() else None
         metrics = json.loads(metrics_path.read_text(encoding="utf-8")) if metrics_path else {}
         warnings = []
         if not weights.exists():
@@ -120,8 +83,8 @@ def build_registry(
                 "dataset_manifest_sha256_recorded": recorded_dataset_sha,
                 "dataset_manifest_sha256_current": current_dataset_sha,
                 "metrics_file": str(metrics_path.resolve()) if metrics_path else "",
-                "metrics": _metric_summary(metrics),
-                "initialization_lineage": manifest.get("initialization_lineage", manifest.get("initialization", {})),
+                "metrics": metric_summary(metrics),
+                "initialization_lineage": manifest.get("initialization_lineage", manifest.get("initialization", {}).get("lineage", {})),
                 "promotion": manifest.get("promotion", {}),
                 "roles": roles,
                 "warnings": warnings,

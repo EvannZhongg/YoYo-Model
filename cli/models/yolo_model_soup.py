@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,12 +12,8 @@ from typing import Any
 import torch
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+from common.files import sha256_file
+from training_v3.run_manifest import initialization_lineage
 
 
 def average_models(baseline: torch.nn.Module, candidate: torch.nn.Module, alpha: float) -> torch.nn.Module:
@@ -51,6 +46,9 @@ def build_soup(args: argparse.Namespace) -> dict[str, Any]:
     candidate_manifest_path = candidate_run / "run_manifest.json"
     candidate_manifest = json.loads(candidate_manifest_path.read_text(encoding="utf-8"))
     candidate_weights = Path(candidate_manifest["artifacts"]["best"]).resolve()
+    parents = [initialization_lineage(path, candidate_manifest["source_groups"])
+               for path in (baseline_weights, candidate_weights)]
+    eligible = all(parent["promotion_eligible"] for parent in parents)
     output_dir = (args.project / args.name).resolve()
     if output_dir.exists():
         raise FileExistsError(f"output run already exists: {output_dir}")
@@ -72,9 +70,9 @@ def build_soup(args: argparse.Namespace) -> dict[str, Any]:
     output_checkpoint["ema"] = None
     output_checkpoint["model_soup"] = {
         "baseline_weights": str(baseline_weights),
-        "baseline_weights_sha256": sha256_file(baseline_weights),
+        "baseline_weights_sha256": parents[0]["weights_sha256"],
         "candidate_weights": str(candidate_weights),
-        "candidate_weights_sha256": sha256_file(candidate_weights),
+        "candidate_weights_sha256": parents[1]["weights_sha256"],
         "candidate_alpha": float(args.alpha),
     }
     torch.save(output_checkpoint, output_weights)
@@ -87,13 +85,13 @@ def build_soup(args: argparse.Namespace) -> dict[str, Any]:
             "run_dir": str(output_dir),
             "initialization_lineage": {
                 "kind": "validation_selected_model_soup",
-                "parent_run_manifest": str(candidate_manifest_path),
-                "evaluation_source_overlap": (candidate_manifest.get("initialization_lineage") or {}).get(
-                    "evaluation_source_overlap", {"val": [], "test": []}
-                ),
-                "promotion_eligible": bool(
-                    (candidate_manifest.get("initialization_lineage") or {}).get("promotion_eligible", False)
-                ),
+                "parent_run_manifests": [parent["parent_run_manifest"] for parent in parents],
+                "training_sources": sorted({source for parent in parents for source in parent["training_sources"]}),
+                "evaluation_source_overlap": {
+                    split: sorted({source for parent in parents for source in parent["evaluation_source_overlap"][split]})
+                    for split in ("val", "test")
+                },
+                "promotion_eligible": eligible,
             },
             "model_soup": output_checkpoint["model_soup"],
             "metrics": {},
@@ -104,7 +102,7 @@ def build_soup(args: argparse.Namespace) -> dict[str, Any]:
                 "last_sha256": "",
             },
             "promotion": {
-                "status": "candidate",
+                "status": "candidate" if eligible else "ineligible_lineage",
                 "rule": "Select alpha on validation only; evaluate test once after selection.",
             },
         }

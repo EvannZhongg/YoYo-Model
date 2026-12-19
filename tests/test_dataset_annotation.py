@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from workbench.annotation_editor import DATASET_ANNOTATION_JS
 from helpers import make_annotation_dataset, make_consecutive_dataset
 from workbench.dataset_annotation import (
-    DATASET_ANNOTATION_JS,
     REVIEW_MAP_FILENAME,
     list_annotation_datasets,
     load_annotation_sample,
@@ -167,9 +167,14 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             dataset, key = make_annotation_dataset(root)
             review_path = root / REVIEW_MAP_FILENAME
             edit = {
-                "yoyo_visibility": "visible",
-                "trick_orientation": "normal",
-                "yoyo_bbox_pixel": [100, 50, 140, 90],
+                "active_yoyo": {
+                    "visibility": "visible",
+                    "trick_orientation": "normal",
+                    "bbox_pixel": [100, 50, 140, 90],
+                    "presentation_orientation": "frontal",
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "partial",
                 "string_polylines_pixel": [[[10, 20], [30, 40]]],
                 "string_review_status": "approved",
@@ -184,19 +189,22 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             review_map = json.loads(review_path.read_text(encoding="utf-8"))
             self.assertNotIn("review_set", review_map["datasets"])
 
-    def test_save_preserves_original_pixel_coordinates_and_updates_999_space(self):
+    def test_save_preserves_pixel_geometry_and_references_strokes(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             dataset, key = make_annotation_dataset(root)
             edit = {
-                "yoyo_visibility": "visible",
-                "trick_orientation": "horizontal",
-                "presentation_orientation": "edge_horizontal",
-                "yoyo_bbox_pixel": [200, 25, 300, 75],
+                "active_yoyo": {
+                    "visibility": "visible",
+                    "trick_orientation": "horizontal",
+                    "presentation_orientation": "edge_horizontal",
+                    "bbox_pixel": [200, 25, 300, 75],
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "visible",
                 "string_polylines_pixel": [[[40, 20], [200, 100], [360, 180]]],
                 "string_review_status": "approved",
-                "bbox_review_status": "reviewed",
                 "reviewer": "tester",
             }
             with patch("workbench.dataset_annotation.DATASETS_DIR", root):
@@ -206,38 +214,39 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             self.assertEqual(annotation["active_yoyo"]["bbox_pixel"], [200.0, 25.0, 300.0, 75.0])
             self.assertEqual(annotation["active_yoyo"]["trick_orientation"], "horizontal")
             self.assertEqual(annotation["active_yoyo"]["presentation_orientation"], "edge_horizontal")
-            self.assertEqual(annotation["active_yoyo"]["bbox_2d"], [499.5, 124.875, 749.25, 374.625])
-            self.assertEqual(annotation["string_polylines_2d"][0], [[99.9, 99.9], [499.5, 499.5], [899.1, 899.1]])
-            self.assertIsNone(annotation["string_mask_polygons_pixel"])
+            self.assertEqual(annotation["string_polylines_pixel"], edit["string_polylines_pixel"])
+            self.assertEqual(annotation["string_path"]["paths"][0]["line_index"], 0)
+            self.assertEqual(annotation["string_path"]["reconstruction_status"], "partial")
+            self.assertEqual(annotation["string_mask_polygons_pixel"], [])
             self.assertEqual(annotation["string_path"]["paths"][0]["edges"][0]["evidence"], "observed")
             self.assertEqual(annotation["workbench_edits"][-1]["actor"], "tester")
             self.assertIn("active_yoyo", annotation["workbench_edits"][-1]["fields"])
 
-    def test_save_defaults_presentation_orientation_when_trick_changes(self):
+    def test_incomplete_edit_preserves_label(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             dataset, key = make_annotation_dataset(root)
-            edit = {
-                "yoyo_visibility": "visible",
-                "trick_orientation": "horizontal",
-                "yoyo_bbox_pixel": [100, 50, 140, 90],
-                "string_visibility": "partial",
-                "string_polylines_pixel": [[[10, 20], [30, 40]]],
-                "string_review_status": "approved",
-            }
+            path = dataset / "canonical" / "labels" / key
+            original = path.read_bytes()
             with patch("workbench.dataset_annotation.DATASETS_DIR", root):
-                result = save_annotation_sample(str(dataset), key, edit)
-
-            self.assertEqual(result["annotation"]["active_yoyo"]["presentation_orientation"], "edge_horizontal")
+                for edit in ({}, {"active_yoyo": {}}, {"string_visibility": "not_visible"}):
+                    with self.assertRaises(ValueError):
+                        save_annotation_sample(str(dataset), key, edit)
+                    self.assertEqual(original, path.read_bytes())
 
     def test_save_rejects_invalid_trick_orientation(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             dataset, key = make_annotation_dataset(root)
             edit = {
-                "yoyo_visibility": "visible",
-                "trick_orientation": "unknown",
-                "yoyo_bbox_pixel": [100, 50, 140, 90],
+                "active_yoyo": {
+                    "visibility": "visible",
+                    "trick_orientation": "unknown",
+                    "bbox_pixel": [100, 50, 140, 90],
+                    "presentation_orientation": "frontal",
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "partial",
                 "string_polylines_pixel": [[[10, 20], [30, 40]]],
                 "string_review_status": "approved",
@@ -251,10 +260,14 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             root = Path(directory)
             dataset, key = make_annotation_dataset(root)
             edit = {
-                "yoyo_visibility": "visible",
-                "trick_orientation": "normal",
-                "presentation_orientation": "diagonal",
-                "yoyo_bbox_pixel": [100, 50, 140, 90],
+                "active_yoyo": {
+                    "visibility": "visible",
+                    "trick_orientation": "normal",
+                    "presentation_orientation": "diagonal",
+                    "bbox_pixel": [100, 50, 140, 90],
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "partial",
                 "string_polylines_pixel": [[[10, 20], [30, 40]]],
                 "string_review_status": "approved",
@@ -268,10 +281,14 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             root = Path(directory)
             dataset, key = make_annotation_dataset(root)
             edit = {
-                "yoyo_visibility": "visible",
-                "trick_orientation": "horizontal",
-                "presentation_orientation": "edge_vertical",
-                "yoyo_bbox_pixel": [100, 50, 140, 90],
+                "active_yoyo": {
+                    "visibility": "visible",
+                    "trick_orientation": "horizontal",
+                    "presentation_orientation": "edge_vertical",
+                    "bbox_pixel": [100, 50, 140, 90],
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "partial",
                 "string_polylines_pixel": [[[10, 20], [30, 40]]],
                 "string_review_status": "approved",
@@ -285,9 +302,14 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             root = Path(directory)
             dataset, key = make_annotation_dataset(root)
             edit = {
-                "yoyo_visibility": "visible",
-                "trick_orientation": "normal",
-                "yoyo_bbox_pixel": [10, 10, 401, 100],
+                "active_yoyo": {
+                    "visibility": "visible",
+                    "trick_orientation": "normal",
+                    "bbox_pixel": [10, 10, 401, 100],
+                    "presentation_orientation": "frontal",
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "not_visible",
                 "string_polylines_pixel": [],
                 "string_review_status": "reviewed",
@@ -301,10 +323,15 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             root = Path(directory)
             dataset, key = make_annotation_dataset(root)
             edit = {
-                "yoyo_visibility": "not_visible",
-                "yoyo_not_visible_reason": "occluded",
-                "trick_orientation": "normal",
-                "yoyo_bbox_pixel": [100, 50, 140, 90],
+                "active_yoyo": {
+                    "visibility": "not_visible",
+                    "not_visible_reason": "occluded",
+                    "trick_orientation": "normal",
+                    "bbox_pixel": [100, 50, 140, 90],
+                    "presentation_orientation": "frontal",
+                    "bbox_review_status": "reviewed",
+                },
+                "backup_yoyos": [],
                 "string_visibility": "not_visible",
                 "string_polylines_pixel": [],
                 "string_review_status": "reviewed",
@@ -321,9 +348,9 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
             dataset, key = make_annotation_dataset(root)
             label = dataset / "canonical" / "labels" / key
             document = json.loads(label.read_text(encoding="utf-8"))
-            document["visibility"] = "uncertain"
-            document["yoyo_not_visible_reason"] = None
-            document["bbox_review_status"] = "needs_review"
+            document["active_yoyo"]["visibility"] = "uncertain"
+            document["active_yoyo"]["not_visible_reason"] = None
+            document["active_yoyo"]["bbox_review_status"] = "needs_review"
             label.write_text(json.dumps(document), encoding="utf-8")
             with (
                 patch("workbench.dataset_annotation.DATASETS_DIR", root),
@@ -334,8 +361,8 @@ class DatasetAnnotationWorkbenchTests(unittest.TestCase):
 
             self.assertTrue(result["reviewed"])
             self.assertTrue(loaded["reviewed"])
-            self.assertEqual(loaded["annotation"]["visibility"], "uncertain")
-            self.assertEqual(loaded["annotation"]["bbox_review_status"], "needs_review")
+            self.assertEqual(loaded["annotation"]["active_yoyo"]["visibility"], "uncertain")
+            self.assertEqual(loaded["annotation"]["active_yoyo"]["bbox_review_status"], "needs_review")
 
 
 if __name__ == "__main__":

@@ -19,8 +19,7 @@ class MergeTemporalDatasetTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             datasets = root / "datasets"
-            source, keys = make_consecutive_dataset(datasets)
-            source = source.rename(datasets / "batch")
+            source, keys = make_consecutive_dataset(datasets, name="batch")
             manifest = json.loads((source / "manifest.json").read_text()) if (source / "manifest.json").exists() else {}
             records = []
             for i, key in enumerate(keys):

@@ -1,6 +1,6 @@
 ---
 name: yoyo-string-annotation
-description: 在 YoYo_model 中按原图标注、逐帧复核或修正悠悠球绳线中心线、球框和朝向。适用于 Workbench 的单帧及连续帧数据集，也可从视频建立并导出独立的 v5 标注项目。
+description: 在 YoYo_model 中按原图标注、逐帧复核或修正悠悠球绳线中心线、球框和朝向。适用于 Workbench 的单帧及连续帧数据集，也可从视频建立并导出独立的 v6 标注项目。
 ---
 
 # 悠悠球绳线标注

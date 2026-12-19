@@ -16,7 +16,7 @@ import cv2
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
-ANNOTATION_SCHEMA = "agent_yoyo_string_annotation_v5"
+ANNOTATION_SCHEMA = "agent_yoyo_string_annotation_v6"
 DATASET_SCHEMA = "yoyo_consecutive_annotation_dataset_v1"
 SAMPLING_SCHEMA = "agent_video_sampling_v1"
 GROUP_SCHEMA = "yoyo_consecutive_groups_v1"
@@ -186,14 +186,11 @@ def initial_label(record: dict[str, Any], sampling_hash: str) -> dict[str, Any]:
         "sampling_role": "anchor",
         "anchor_frame_index": record["frame_index"],
         "sampling_manifest_sha256": sampling_hash,
-        "active_yoyo": {"visibility": "visible", "not_visible_reason": None, "trick_orientation": "normal", "presentation_orientation": "frontal", "bbox_pixel": None, "bbox_2d": None, "bbox_review_status": "needs_review"},
+        "active_yoyo": {"visibility": "uncertain", "not_visible_reason": None, "trick_orientation": "normal", "presentation_orientation": "frontal", "bbox_pixel": None, "bbox_review_status": "needs_review"},
         "backup_yoyos": [],
         "string_visibility": "partial",
-        "string_polylines_pixel": None,
-        "string_polylines_2d": None,
-        "string_polyline_pixel": None,
-        "string_polyline_2d": None,
-        "string_mask_polygons_pixel": None,
+        "string_polylines_pixel": [],
+        "string_mask_polygons_pixel": [],
         "yoyo_division": "1A",
         "scene_label": "unknown",
         "string_path": {"topology": "uncertain", "reconstruction_status": "uncertain", "paths": [], "unresolved_gaps": []},
@@ -293,7 +290,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--groups-per-video", type=int, help="fixed group count for every source video")
     parser.add_argument("--frames-per-group", type=int, default=5)
     parser.add_argument("--jpeg-quality", type=int, default=96)
-    parser.add_argument("--reference-dataset", action="append", default=None, help="dataset root whose manifest source frames are excluded; repeatable (default: datasets/1Ayoyo_dataset and datasets/1Ayoyo_consecutive); pass --reference-dataset \"\" to disable")
+    parser.add_argument("--reference-dataset", action="append", default=None, help="dataset root whose manifest source frames are excluded; repeatable (default: datasets/1Ayoyo_training and datasets/1Ayoyo_consecutive); pass --reference-dataset \"\" to disable")
     args = parser.parse_args(argv)
     if bool(args.groups) == bool(args.groups_per_video):
         parser.error("provide exactly one of --groups or --groups-per-video")
@@ -302,7 +299,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.groups is not None and args.groups < 1:
         parser.error("--groups must be positive")
     if args.reference_dataset is None:
-        args.reference_dataset = ["datasets/1Ayoyo_dataset", "datasets/1Ayoyo_consecutive"]
+        args.reference_dataset = ["datasets/1Ayoyo_training", "datasets/1Ayoyo_consecutive"]
     elif args.reference_dataset == [""]:
         args.reference_dataset = []
     elif "" in args.reference_dataset:

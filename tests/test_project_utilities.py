@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from common.files import atomic_write_text, collect_files, sha256_file
-from cli.models.model_registry import _metric_summary
+from training_v3.run_manifest import metric_summary
 
 
 class CommonFileTests(unittest.TestCase):
@@ -60,8 +60,22 @@ class CommonFileTests(unittest.TestCase):
 
 
 class ModelRegistryMetricTests(unittest.TestCase):
+    def test_registry_uses_annotated_centerline_metrics(self):
+        from cli.models.model_registry import build_registry
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "runs" / "semantic"
+            run.mkdir(parents=True)
+            (run / "run_manifest.json").write_text('{"task":"binary_semantic_segmentation"}')
+            (run / "test_semantic_metrics_v2.json").write_text(
+                '{"metrics":{"centerline":{"f1":0.9,"metric":"pooled_annotated_centerline_f1_at_8_source_px"}}}'
+            )
+            entry = build_registry(root)["models"][0]
+            self.assertEqual(entry["metrics"]["centerline_f1_at_8"], 0.9)
+
     def test_summarizes_ultralytics_detection_and_segmentation_metrics(self):
-        summary = _metric_summary(
+        summary = metric_summary(
             {
                 "split": "test",
                 "metrics": {
@@ -77,7 +91,7 @@ class ModelRegistryMetricTests(unittest.TestCase):
         self.assertEqual(summary["split"], "test")
 
     def test_summarizes_ultralytics_classification_metrics(self):
-        summary = _metric_summary(
+        summary = metric_summary(
             {
                 "metrics": {
                     "metrics/accuracy_top1": 0.75,

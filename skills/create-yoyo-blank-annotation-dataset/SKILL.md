@@ -1,6 +1,6 @@
 ---
 name: create-yoyo-blank-annotation-dataset
-description: Create or append deduplicated blank agent_yoyo_string_annotation_v5 samples from yoyo videos for the Workbench manual annotation queue. Use when preparing new annotation data without model-generated geometry or model-review decisions.
+description: Create or append deduplicated blank agent_yoyo_string_annotation_v6 samples from yoyo videos for the Workbench manual annotation queue. Use when preparing new annotation data without model-generated geometry or model-review decisions.
 ---
 
 # Create Yoyo Blank Annotation Dataset
@@ -46,7 +46,7 @@ Workbench server for the operation:
   --frames-per-video 12 --append
 ```
 
-Never append to `datasets/1Ayoyo_dataset`. Never overwrite, rename, delete, or
+Never append to `datasets/1Ayoyo_training`. Never overwrite, rename, delete, or
 manually normalize an existing image, label, or Workbench review entry. Let the
 generator update the dataset manifest as part of the append operation. It must
 preserve existing review data and report
@@ -64,7 +64,7 @@ datasets/<dataset-name>/
 `-- sampling_manifest.json
 ```
 
-The labels must use `agent_yoyo_string_annotation_v5`, contain no boxes,
+The labels must use `agent_yoyo_string_annotation_v6`, contain no boxes,
 polylines, masks, or paths, and retain source/frame provenance. Select the new
 dataset directly on the Workbench data-annotation page; no import or copy step
 is needed.

@@ -215,8 +215,7 @@ def main() -> int:
             json.dumps(
                 {
                     "coordinate_frame": {"type": "rendered_image", "render_size": [320, 180]},
-                    "visibility": "visible",
-                    "yoyo_bbox_pixel": [150, 122.5, 170, 142.5],
+                    "active_yoyo": {"visibility": "visible", "bbox_pixel": [150, 122.5, 170, 142.5], "trick_orientation": "normal", "presentation_orientation": "frontal"},
                     "string_visibility": "visible",
                     "string_polylines_pixel": [[[70, 30], [105, 52.5], [130, 90], [160, 122.5]]],
                     "yoyo_division": "1A",
@@ -230,7 +229,7 @@ def main() -> int:
         scaled_saved = json.loads(label.read_text(encoding="utf-8"))
         assert scaled_saved["string_polylines_pixel"][0][0] == [140.0, 60.0]
         assert scaled_saved["active_yoyo"]["bbox_pixel"] == [300.0, 245.0, 340.0, 285.0]
-        assert scaled_saved["string_path"]["paths"][0]["points_pixel"] == scaled_saved["string_polylines_pixel"][0]
+        assert scaled_saved["string_path"]["paths"][0]["line_index"] == 0
         assert len(scaled_saved["string_path"]["paths"][0]["edges"]) == 3
         patch = root / "point-patch.json"
         patch.write_text(
@@ -259,7 +258,7 @@ def main() -> int:
         patch.write_text(json.dumps({"set": {"string_polylines_pixel": replacement}}), encoding="utf-8")
         run("apply-patch", "--label", str(label), "--patch", str(patch), "--actor", "patch-test")
         paths = json.loads(label.read_text(encoding="utf-8"))["string_path"]["paths"]
-        assert [path["points_pixel"] for path in paths] == replacement
+        assert [path["line_index"] for path in paths] == list(range(len(replacement)))
         run("apply", "--label", str(label), "--candidate", str(candidate), "--actor", "patch-reset")
         review_dir = root / "review"
         run("render", "--label", str(label), "--output", str(review_dir))
@@ -334,7 +333,7 @@ def main() -> int:
             "negative-test",
         )
         saved = json.loads(label.read_text(encoding="utf-8"))
-        assert saved["string_polylines_pixel"] is None
+        assert saved["string_polylines_pixel"] == []
         assert saved["string_review_status"] == "auto_labeled_needs_review"
         run("audit", "--labels", str(project / "labels"), "--require-approved", "--strict", expected=1)
 
@@ -342,8 +341,7 @@ def main() -> int:
         missing_path.write_text(
             json.dumps(
                 {
-                    "visibility": "visible",
-                    "yoyo_bbox_pixel": [300, 245, 340, 285],
+                    "active_yoyo": {"visibility": "visible", "bbox_pixel": [300, 245, 340, 285], "trick_orientation": "normal", "presentation_orientation": "frontal"},
                     "string_visibility": "visible",
                     "string_polylines_pixel": [[[140, 60], [320, 245]]],
                     "string_path": {"topology": "uncertain", "reconstruction_status": "uncertain", "paths": []},
@@ -424,7 +422,7 @@ def main() -> int:
         v_candidate.write_text(
             json.dumps(
                 {
-                    "visibility": "uncertain",
+                    "active_yoyo": {"visibility": "uncertain"},
                     "string_visibility": "visible",
                     "string_mask_polygons_pixel": [v_polygon],
                     "string_path": {
@@ -449,7 +447,7 @@ def main() -> int:
         shortcut_candidate.write_text(
             json.dumps(
                 {
-                    "visibility": "uncertain",
+                    "active_yoyo": {"visibility": "uncertain"},
                     "string_visibility": "visible",
                     "string_polylines_pixel": [[[100, 80], [540, 80]]],
                     "string_mask_polygons_pixel": [v_polygon],

@@ -28,7 +28,7 @@ import numpy as np
 from config import BASE_DIR, DETECTION_CONFIG, ORIENTATION_CONFIG, STRING_TRACKING_CONFIG, TRACKING_CONFIG
 from yoyo_detection.inference import extract_detections as detector_extract_detections
 from string_segmentation.semantic_model import (
-    is_semantic_checkpoint,
+    inference_parameters,
     letterbox,
     load_checkpoint as load_semantic_checkpoint,
     normalize_image_for_inference,
@@ -156,8 +156,6 @@ def _load_string_model(
         logger.warning("String segmentation model not found: %s", path)
         return None, f"missing: {path}"
     try:
-        if not is_semantic_checkpoint(path):
-            return None, f"unsupported checkpoint: {path}"
         import torch
 
         requested_device = str(device).strip()
@@ -172,7 +170,7 @@ def _load_string_model(
             try:
                 import torch
 
-                input_width, input_height, _ = _semantic_inference_parameters(
+                input_width, input_height, _ = inference_parameters(
                     checkpoint["model_config"], float(inference_scale)
                 )
                 model.requires_grad_(False)
@@ -192,7 +190,6 @@ def _load_string_model(
             except Exception as exc:
                 logger.warning("Semantic CUDA graph unavailable; using eager inference: %s", exc)
         return {
-            "kind": "semantic",
             "model": model,
             "checkpoint": checkpoint,
             "device": semantic_device,
@@ -202,21 +199,6 @@ def _load_string_model(
     except Exception as exc:
         logger.warning("Semantic string weights unavailable (%s): %s", path, exc)
         return None, f"semantic_error: {exc}"
-
-
-def _semantic_inference_parameters(
-    model_config: dict[str, Any],
-    scale_value: float,
-) -> tuple[int, int, float]:
-    scale = float(scale_value)
-    if not 0.5 <= scale <= 2.0:
-        raise ValueError("semantic_inference_scale must be between 0.5 and 2.0")
-    base_width = int(model_config["input_width"])
-    base_height = int(model_config["input_height"])
-    input_width = max(32, int(round(base_width * scale / 16.0)) * 16)
-    input_height = max(32, int(round(base_height * scale / 16.0)) * 16)
-    component_area_scale = (input_width * input_height) / max(1.0, float(base_width * base_height))
-    return input_width, input_height, component_area_scale
 
 
 def _inference_interval_frames(video_fps: float, target_fps: float) -> int:
@@ -376,65 +358,63 @@ def _predict_string_model(
 ) -> dict[str, Any] | None:
     if model is None:
         return None
-    if isinstance(model, dict) and model.get("kind") == "semantic":
-        checkpoint = model["checkpoint"]
-        primary_model = model["model"]
-        model_device = model["device"]
-        model_config = checkpoint["model_config"]
-        scale = float(semantic_inference_scale)
-        input_width, input_height, _ = _semantic_inference_parameters(model_config, scale)
-        if prepared_letterbox is None:
-            tensor, meta = prepare_letterboxed_input(
-                frame,
-                input_width,
-                input_height,
-                model_device,
-            )
-        else:
-            image, _, meta = prepared_letterbox
-            if (meta.target_width, meta.target_height) != (input_width, input_height):
-                raise ValueError("Prepared semantic letterbox has an unexpected size")
-            tensor = normalize_image_for_inference(image, model_device)
-        threshold = max(float(checkpoint.get("threshold", 0.5)), float(confidence))
-        low_threshold = string_low_threshold
-        if low_threshold is not None:
-            low_threshold = min(float(low_threshold), threshold)
-        max_components = max(1, int(max_components))
-        probability = predict_prepared_probability(primary_model, tensor)
-        observation = semantic_mask_observation(
+    checkpoint = model["checkpoint"]
+    primary_model = model["model"]
+    model_device = model["device"]
+    model_config = checkpoint["model_config"]
+    scale = float(semantic_inference_scale)
+    input_width, input_height, _ = inference_parameters(model_config, scale)
+    if prepared_letterbox is None:
+        tensor, meta = prepare_letterboxed_input(
+            frame,
+            input_width,
+            input_height,
+            model_device,
+        )
+    else:
+        image, _, meta = prepared_letterbox
+        if (meta.target_width, meta.target_height) != (input_width, input_height):
+            raise ValueError("Prepared semantic letterbox has an unexpected size")
+        tensor = normalize_image_for_inference(image, model_device)
+    threshold = max(float(checkpoint.get("threshold", 0.5)), float(confidence))
+    low_threshold = string_low_threshold
+    if low_threshold is not None:
+        low_threshold = min(float(low_threshold), threshold)
+    max_components = max(1, int(max_components))
+    probability = predict_prepared_probability(primary_model, tensor)
+    observation = semantic_mask_observation(
+        probability,
+        meta,
+        threshold=threshold,
+        low_threshold=low_threshold,
+        yoyo=yoyo,
+        min_component_pixels=8,
+        hand_points=[
+            [float(wrist["x"]), float(wrist["y"])]
+            for wrist in (wrists or [])
+            if "x" in wrist and "y" in wrist
+        ],
+        max_components=max_components,
+    )
+    if color_probability_augment:
+        observation = _augment_semantic_color_observation(
+            frame,
+            yoyo,
+            observation,
             probability,
             meta,
-            threshold=threshold,
-            low_threshold=low_threshold,
-            yoyo=yoyo,
-            min_component_pixels=8,
-            hand_points=[
-                [float(wrist["x"]), float(wrist["y"])]
-                for wrist in (wrists or [])
-                if "x" in wrist and "y" in wrist
-            ],
-            max_components=max_components,
+            threshold,
+            color_probability_min_mean,
+            color_probability_min_fraction,
+            color_semantic_prefilter,
+            bright_line_augment,
+            bright_line_min_mean,
+            max_components,
         )
-        if color_probability_augment:
-            observation = _augment_semantic_color_observation(
-                frame,
-                yoyo,
-                observation,
-                probability,
-                meta,
-                threshold,
-                color_probability_min_mean,
-                color_probability_min_fraction,
-                color_semantic_prefilter,
-                bright_line_augment,
-                bright_line_min_mean,
-                max_components,
-            )
-        if observation is not None:
-            observation["inference_scale"] = round(scale, 4)
-            observation["inference_size"] = [input_width, input_height]
-        return observation
-    return None
+    if observation is not None:
+        observation["inference_scale"] = round(scale, 4)
+        observation["inference_size"] = [input_width, input_height]
+    return observation
 
 
 def _prepare_semantic_letterbox(
@@ -442,9 +422,9 @@ def _prepare_semantic_letterbox(
     frame: np.ndarray,
     semantic_inference_scale: float,
 ) -> tuple[np.ndarray, np.ndarray | None, Any] | None:
-    if not isinstance(model, dict) or model.get("kind") != "semantic":
+    if model is None:
         return None
-    input_width, input_height, _ = _semantic_inference_parameters(
+    input_width, input_height, _ = inference_parameters(
         model["checkpoint"]["model_config"],
         float(semantic_inference_scale),
     )
@@ -1127,10 +1107,7 @@ def track_video(
             thread_name_prefix="semantic-letterbox",
         )
         if parallel_semantic_preprocess
-        and isinstance(string_model, dict)
-        and string_model.get("kind") in {
-            "semantic",
-        }
+        and string_model is not None
         else None
     )
 
@@ -1589,7 +1566,7 @@ def track_video(
         "source_video": str(source_video_path.resolve()),
         "weights": str(weights_path.resolve()),
         "string_model_kind": (
-            string_model.get("kind", "semantic") if isinstance(string_model, dict) else "disabled_or_unavailable"
+            "semantic" if string_model is not None else "disabled_or_unavailable"
         ) if string_model is not None else "disabled_or_unavailable",
         "parameters": {
             "confidence": confidence,
