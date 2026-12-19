@@ -2,7 +2,7 @@
 
 ## Layout
 
-Workbench discovers a dataset below `datasets/` when it contains paired
+Workbench discovers a direct child of `datasets/` when it contains paired
 `canonical/images` and `canonical/labels` trees. Each label filename mirrors its
 image filename and uses the `.json` suffix.
 
@@ -17,7 +17,7 @@ Each label uses `agent_yoyo_string_annotation_v6` and records source-video
 hash, source group, frame index, timestamp, sequence, image hash/size, and the
 sampling-manifest hash.
 
-Geometry is empty: boxes, polylines, masks, and paths must contain no data.
+Store `string_polylines_pixel`, `string_mask_polygons_pixel` and `string_path.paths` as empty arrays.
 Initialize the manual queue with an `active_yoyo` record containing
 `visibility=uncertain`, `not_visible_reason=null`, `trick_orientation=normal`,
 `presentation_orientation=frontal`, `bbox_pixel=null`, and

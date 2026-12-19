@@ -1,4 +1,4 @@
 interface:
-  display_name: "Extract Yoyo Temporal Dataset"
-  short_description: "Extract grouped consecutive video frames"
-  default_prompt: "Use $extract-yoyo-temporal-dataset to extract consecutive frame groups for temporal string tracking."
+  display_name: "悠悠球 Temporal 抽帧"
+  short_description: "从视频抽取多组连续帧，生成供工作台逐帧核验和整组确认的批次"
+  default_prompt: "使用 $extract-yoyo-temporal-dataset 从指定视频抽取多组连续帧，检查参考集去重并创建 Temporal 标注批次。"

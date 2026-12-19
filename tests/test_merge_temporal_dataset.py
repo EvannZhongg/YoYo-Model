@@ -1,52 +1,108 @@
+import importlib.util
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from helpers import make_consecutive_dataset
-import importlib.util
+import cv2
+import numpy as np
 
-_SCRIPT = Path(__file__).parents[1] / "skills" / "merge-yoyo-temporal-dataset" / "scripts" / "merge_temporal_dataset.py"
-_SPEC = importlib.util.spec_from_file_location("merge_temporal_dataset", _SCRIPT)
-_MODULE = importlib.util.module_from_spec(_SPEC)
-assert _SPEC.loader is not None
-_SPEC.loader.exec_module(_MODULE)
-merge = _MODULE.merge
+from workbench import dataset_annotation as base
+from workbench.temporal_annotation import set_temporal_group_reviewed
+
+
+def skill_script(skill, name):
+    path = Path(__file__).parents[1] / "skills" / skill / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+extractor = skill_script("extract-yoyo-temporal-dataset", "extract_temporal_groups")
+merger = skill_script("merge-yoyo-temporal-dataset", "merge_temporal_dataset")
 
 
 class MergeTemporalDatasetTests(unittest.TestCase):
-    def test_merges_confirmed_non_contiguous_selection_and_carries_frame_reviews(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            datasets = root / "datasets"
-            source, keys = make_consecutive_dataset(datasets, name="batch")
-            manifest = json.loads((source / "manifest.json").read_text()) if (source / "manifest.json").exists() else {}
-            records = []
-            for i, key in enumerate(keys):
-                records.append({"image": f"canonical/images/video-a/frame-{10+i:03d}.jpg", "label": f"canonical/labels/{key}", "image_sha256": ""})
-            # Build the minimal skill manifests expected by the merge validator.
-            import hashlib
-            for record in records:
-                record["image_sha256"] = hashlib.sha256((source / record["image"]).read_bytes()).hexdigest()
-                record.update({"source_video_sha256": "video-hash", "source_group": "video-a", "frame_index": 10 + len(records) - len(records), "group_id": "video-a--run-10-13"})
-            for i, record in enumerate(records):
-                record["frame_index"] = 10 + i
-            (source / "manifest.json").write_text(json.dumps({"schema_version": "yoyo_consecutive_annotation_dataset_v1", "dataset_id": source.name, "records": records}), encoding="utf-8")
-            (source / "sampling_manifest.json").write_text(json.dumps({"sampling_method": "evenly_spaced_non_overlapping_consecutive_groups"}), encoding="utf-8")
-            groups = json.loads((source / "consecutive_groups.json").read_text())
-            groups["dataset_id"] = source.name
-            (source / "consecutive_groups.json").write_text(json.dumps(groups), encoding="utf-8")
-            (source / "temporal_review.json").write_text(json.dumps({"schema_version": "yoyo_temporal_review_v1", "dataset_id": source.name, "groups": {"video-a--run-10-13": {"status": "confirmed", "selected_sample_keys": [keys[0], keys[2], keys[3]], "selected_frame_indices": [10, 12, 13]}}}), encoding="utf-8")
-            review_map = root / "review.json"
-            review_map.write_text(json.dumps({"schema_version": "yoyo_dataset_review_v3", "datasets": {"batch": {"samples": {keys[0]: {"confirmed": True, "reviewer": "r"}}}}}), encoding="utf-8")
-            target = datasets / "1Ayoyo_temporal"
-            result = merge(source, target, review_map)
-            self.assertTrue(result["ok"])
-            self.assertFalse((target / "temporal_review.json").exists())
-            merged = json.loads((target / "consecutive_groups.json").read_text())
-            self.assertEqual([f["frame_index"] for f in merged["groups"][0]["frames"]], [10, 12, 13])
-            carried = json.loads(review_map.read_text())["datasets"]["1Ayoyo_temporal"]["samples"]
-            self.assertIn(keys[0], carried)
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        datasets = root / "datasets"
+        self.source = datasets / "batch"
+        self.target = datasets / "1Ayoyo_temporal"
+        self.review_map = root / "workbench_state" / "dataset_review_status.json"
+        paths = patch.multiple(base, DATASETS_DIR=datasets, REVIEW_MAP_PATH=self.review_map)
+        paths.start()
+        self.addCleanup(paths.stop)
+        video = root / "source.avi"
+        writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 25, (64, 48))
+        try:
+            for index in range(10):
+                writer.write(np.full((48, 64, 3), 20 * index, dtype=np.uint8))
+        finally:
+            writer.release()
+        self.args = ["--videos", str(video), "--output", str(self.source), "--groups", "2", "--reference-dataset", ""]
+        extractor.extract(extractor.parse_args(self.args))
+        group = json.loads((self.source / "consecutive_groups.json").read_text())["groups"][0]
+        self.keys = [frame["sample_key"] for frame in group["frames"][::2]]
+        for key in self.keys:
+            base.set_annotation_sample_reviewed(str(self.source), key, "reviewer", confirmed=True)
+        set_temporal_group_reviewed(str(self.source), group["group_id"], "reviewer")
+
+    def test_merge_into_empty_target_preserves_reviewed_subset(self):
+        self.target.mkdir()
+        result = merger.merge(self.source, self.target)
+        self.assertEqual((result["group_count"], result["sample_count"]), (1, 3))
+        self.assertFalse((self.target / "temporal_review.json").exists())
+        groups = json.loads((self.target / "consecutive_groups.json").read_text())["groups"]
+        self.assertEqual([f["frame_index"] for f in groups[0]["frames"]], [0, 2, 4])
+        samples = base._dataset_reviews(base._read_review_map(), self.target)
+        self.assertEqual(set(samples), set(self.keys))
+        for key in self.keys:
+            label = self.target / "canonical" / "labels" / key
+            self.assertTrue(base._review_summary(label, samples[key])["reviewed"])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            merger.merge(self.source, self.target)
+
+    def test_stale_frame_stops_merge(self):
+        label = self.source / "canonical" / "labels" / self.keys[0]
+        label.write_bytes(label.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            merger.merge(self.source, self.target)
+        self.assertFalse(self.target.exists())
+
+    def test_map_write_failure_restores_target(self):
+        original = self.review_map.read_bytes()
+        replace = os.replace
+
+        def fail_review(src, dst):
+            if dst == self.review_map:
+                raise OSError("review write failed")
+            replace(src, dst)
+
+        with patch.object(merger.os, "replace", side_effect=fail_review):
+            for exists in (False, True):
+                if exists:
+                    self.target.mkdir()
+                with self.assertRaisesRegex(OSError, "review write failed"):
+                    merger.merge(self.source, self.target)
+                self.assertEqual(self.target.exists(), exists)
+                self.assertEqual(list(self.target.glob("*")), [])
+                self.assertEqual(self.review_map.read_bytes(), original)
+
+    def test_unresolved_reference_blocks_extraction(self):
+        manifest = {"records": [{"canonical_label": "missing.json"}]}
+        (self.source / "manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaises(FileNotFoundError):
+            extractor.load_reference_provenance([self.source])
+
+    def test_sampling_constraints(self):
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            extractor.parse_args([*self.args, "--frames-per-group", "2"])
+        self.assertEqual(extractor.choose_starts(1000000, 5, 2, "hash", {("hash", 0)}), [1, 999995])
 
 
 if __name__ == "__main__":

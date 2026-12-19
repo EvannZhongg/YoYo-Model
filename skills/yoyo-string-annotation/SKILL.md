@@ -19,7 +19,7 @@ description: 在 YoYo_model 中按原图标注、逐帧复核或修正悠悠球�
 
 1. 从 `manifest.json` 和工作台索引核对 `sample_key`、图像和 `frame_index`。连续组按 `consecutive_groups.json` 的帧顺序定位，区分用户给出的序号和原视频帧号。保留范围外标签、来源信息和数据清单。
 2. 按数据集类型用 `dataset`、`consecutive` 或 `temporal` 的 `.load` 和 `.save`。批量处理可在同一 Python 进程调用 `workbench.control.call_operation`，参数见 [工作台控制说明](../../docs/workbench-control.md)。按帧保存实际改动，连续组保持 `propagate_remaining=false`。
-3. 从当前标签构造完整 `edit_json`，保留未修改的 `active_yoyo`、`backup_yoyos`、`string_visibility`、`string_polylines_pixel` 和 `string_review_status`。裁剪或缩放视图的点先还原到原图。用 `reviewer="codex"` 记录编辑。核对通过的绳线用 `reviewed`，存疑用 `unresolved`。保存会重建折线路径、更新归一化坐标、清空多边形掩码并使该帧人工确认失效。已有掩码需保留时不要通过折线接口覆盖。
+3. 从当前标签构造完整 `edit_json`，保留未修改的 `active_yoyo`、`backup_yoyos`、`string_visibility`、`string_polylines_pixel` 和 `string_review_status`。裁剪或缩放视图的点先还原到原图。用 `reviewer="codex"` 记录编辑。核对通过的绳线用 `reviewed`，存疑用 `unresolved`。保存会使该帧的人工确认失效。折线改变、绳线设为 `not_visible` 或原标签处于 `needs_review` 时，工作台会重建像素路径并清空多边形掩码。路径中的 `line_index` 是 `string_polylines_pixel` 的零基索引。需要保留掩码时先核对这三个条件。
 4. 回读改动，核对图像哈希、球框、折线和路径一致性，复查叠图。报告修改范围、存疑帧和人工确认状态。人工确认由核验人员单独操作。
 
 需要坐标网格和局部细节时可运行以下命令，输出放在标签目录之外。

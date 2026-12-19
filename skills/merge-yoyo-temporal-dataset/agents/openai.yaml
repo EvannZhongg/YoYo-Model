@@ -1,4 +1,4 @@
 interface:
-  display_name: "Merge Yoyo Temporal Dataset"
-  short_description: "Merge confirmed temporal groups safely"
-  default_prompt: "Use $merge-yoyo-temporal-dataset to merge confirmed groups into datasets/1Ayoyo_temporal."
+  display_name: "悠悠球 Temporal 合并"
+  short_description: "核对单帧审核版本和来源，将已确认的时序帧组汇入合并集"
+  default_prompt: "使用 $merge-yoyo-temporal-dataset 检查批次内已确认组及逐帧审核记录，将有效帧合并到 datasets/1Ayoyo_temporal。"

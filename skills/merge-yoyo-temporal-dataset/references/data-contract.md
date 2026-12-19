@@ -1,23 +1,8 @@
-# Temporal merge contract
+# Temporal 合并数据约定
 
-The input batch is a temporal extraction dataset carrying
-`temporal_review.json` (`yoyo_temporal_review_v1`). A source group is eligible
-only when its entry has `status: confirmed` and at least three
-`selected_sample_keys`. Every selected key must occur in the matching group in
-`consecutive_groups.json` and resolve to a canonical label/image pair.
+源批次由 `extract-yoyo-temporal-dataset` 生成。`manifest.json`、`consecutive_groups.json` 和 `temporal_review.json` 的 `dataset_id` 必须与目录名一致。
 
-The aggregate `datasets/1Ayoyo_temporal` keeps:
-
-- canonical images and `agent_yoyo_string_annotation_v6` labels;
-- one manifest record per selected frame;
-- source video SHA-256 and frame index provenance;
-- groups containing the selected frames in source order, including gaps;
-- generation-run metadata identifying each imported source manifest.
-
-It does not keep `temporal_review.json`, `status`, reviewer identity, or group
-confirmation timestamps. Those fields authorize import from an individual
-annotation batch but are not part of the aggregate training data contract.
-
-An aggregate group may have non-consecutive source frame indices. It must
-contain at least three frames in strictly increasing order. Train/validation/
-test partitioning must treat a complete group as one atomic unit.
+- 仅处理 `status=confirmed` 的组。`selected_sample_keys` 和 `selected_frame_indices` 必须按来源顺序一一对应，至少 3 帧，允许跳帧。
+- 每个键精确对应 `canonical/labels/<sample_key>`。核对组、清单、v6 标签和图像的对应关系。`yoyo_dataset_review_v3` 中的 `confirmed`、`label_size_bytes` 和 `label_mtime_ns` 必须匹配当前帧。
+- 目标 `manifest.json` 使用 `yoyo_temporal_dataset_v1`。每个选中帧保留图像、标签和来源。`consecutive_groups.json` 只列选中帧，`sampling_manifest.json` 记录合并批次和来源清单哈希。
+- 单帧审核绑定复制到目标数据集键。组确认记录 `temporal_review.json` 留在源批次。划分训练、验证和测试集时，同一 `source_group` 的所有组保持在同一拆分。

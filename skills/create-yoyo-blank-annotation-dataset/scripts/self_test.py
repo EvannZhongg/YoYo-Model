@@ -80,6 +80,7 @@ def assert_initial_defaults(dataset: Path) -> None:
         label = json.loads(path.read_text(encoding="utf-8"))
         assert label["active_yoyo"]["visibility"] == "uncertain"
         assert label["active_yoyo"]["trick_orientation"] == "normal"
+        assert label["active_yoyo"]["presentation_orientation"] == "frontal"
         assert label["string_visibility"] == "partial"
         assert label["active_yoyo"]["bbox_pixel"] is None
         assert label["active_yoyo"]["bbox_review_status"] == "needs_review"
@@ -149,7 +150,6 @@ def run() -> None:
             "string_visibility": "not_visible",
             "string_polylines_pixel": [],
             "string_review_status": "reviewed",
-            "bbox_review_status": "reviewed",
             "reviewer": "human-reviewer",
         })
         workbench_annotation.set_annotation_sample_reviewed(
@@ -162,7 +162,6 @@ def run() -> None:
             "string_visibility": "uncertain",
             "string_polylines_pixel": [],
             "string_review_status": "needs_review",
-            "bbox_review_status": "needs_review",
             "reviewer": "human-editor",
         })
         protected_label = first / "canonical" / "labels" / Path(protected_key)

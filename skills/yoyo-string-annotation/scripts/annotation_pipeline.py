@@ -27,24 +27,18 @@ YOYO_VISIBILITY = {"visible", "partial", "not_visible", "uncertain"}
 YOYO_NOT_VISIBLE_REASONS = {"occluded", "out_of_frame", "absent"}
 YOYO_DIVISIONS = {"1A", "2A", "3A", "4A", "5A"}
 SCENE_LABELS = {"trick", "transition", "non_trick", "unknown"}
-TRICK_ORIENTATIONS = {"normal", "horizontal", "unknown", "not_applicable"}
+PRESENTATIONS = {
+    "normal": ("frontal", "edge_vertical"),
+    "horizontal": ("edge_horizontal",),
+    "not_applicable": ("unknown",),
+    "unknown": ("unknown",),
+}
 TOPOLOGIES = {"open", "loop", "branched", "multiple", "uncertain"}
 RECONSTRUCTION_STATUS = {"complete", "partial", "uncertain", "not_applicable"}
 EDGE_EVIDENCE = {"observed", "temporal", "inferred"}
 PATH_ANCHORS = {"yoyo", "unknown"}
 ACCEPTED_REVIEW = {"approved", "reviewed"}
 REQUIRED_APPROVAL_ROLES = {"geometry-critic", "semantic-critic"}
-REMOVED_FIELDS = {"variation_tags", "string_attachment_class", "dataset_management"}
-LEGACY_NON_TASK_FIELDS = {
-    "hands",
-    "hands_pixel",
-    "hands_2d",
-    "hands_normalized",
-    "hand_landmarks_pixel",
-    "hand_pose",
-    "pose",
-    "pose_person",
-}
 ALLOWED_LABEL_FIELDS = {
     "schema_version", "created_at_utc", "updated_at_utc", "source_image",
     "source_image_original", "visualization", "image_sha256", "image_size",
@@ -73,7 +67,7 @@ CORE_FIELDS = (
 )
 
 
-def normalize_yoyo_record(raw: Any, width: int, height: int, default_orientation: str = "normal") -> dict[str, Any]:
+def normalize_yoyo_record(raw: Any) -> dict[str, Any]:
     """Normalize one active or backup yoyo using the canonical nested shape."""
     raw = raw if isinstance(raw, dict) else {}
     visibility = str(raw.get("visibility", "uncertain")).lower()
@@ -81,19 +75,12 @@ def normalize_yoyo_record(raw: Any, width: int, height: int, default_orientation
         visibility = "uncertain"
     reason = str(raw.get("not_visible_reason") or "").lower()
     reason = reason if visibility == "not_visible" and reason in YOYO_NOT_VISIBLE_REASONS else None
-    orientation = str(raw.get("trick_orientation") or default_orientation).lower()
-    if orientation not in TRICK_ORIENTATIONS:
-        orientation = default_orientation if default_orientation in TRICK_ORIENTATIONS else "unknown"
-    presentation = str(raw.get("presentation_orientation") or "").lower()
-    allowed = {
-        "normal": {"frontal", "edge_vertical"},
-        "horizontal": {"edge_horizontal"},
-        "not_applicable": {"unknown"},
-        "unknown": {"unknown"},
-    }.get(orientation, {"unknown"})
-    default_presentation = {"normal": "frontal", "horizontal": "edge_horizontal", "not_applicable": "unknown"}.get(orientation, "unknown")
-    if presentation not in allowed:
-        presentation = default_presentation
+    orientation = str(raw.get("trick_orientation") or "unknown").lower()
+    if orientation not in PRESENTATIONS:
+        raise ValueError(f"unsupported trick_orientation: {orientation}")
+    presentation = str(raw.get("presentation_orientation") or PRESENTATIONS[orientation][0]).lower()
+    if presentation not in PRESENTATIONS[orientation]:
+        raise ValueError("presentation_orientation does not match trick_orientation")
     raw_box = bbox(raw.get("bbox_pixel"))
     if visibility == "not_visible":
         raw_box = None
@@ -490,20 +477,15 @@ def normalize_path(raw: Any, width: int, height: int, strokes: list) -> dict[str
 def normalize_candidate(base: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
     width, height = [int(item) for item in base["image_size"]]
     candidate = transform_candidate_coordinates(candidate, width, height)
-    result = copy.deepcopy(base)
-    result.pop("bbox_review_status", None)
-    for removed_field in REMOVED_FIELDS:
-        result.pop(removed_field, None)
-    for field in LEGACY_NON_TASK_FIELDS:
-        result.pop(field, None)
+    result = {key: copy.deepcopy(value) for key, value in base.items() if key in ALLOWED_LABEL_FIELDS}
     string_visibility = str(candidate.get("string_visibility", result.get("string_visibility", "uncertain"))).lower()
     result["string_visibility"] = string_visibility if string_visibility in STRING_VISIBILITY else "uncertain"
     active_source = candidate.get("active_yoyo", result["active_yoyo"])
-    result["active_yoyo"] = normalize_yoyo_record(active_source, width, height, "normal")
+    result["active_yoyo"] = normalize_yoyo_record(active_source)
     backup_source = candidate.get("backup_yoyos", result.get("backup_yoyos", []))
     if not isinstance(backup_source, list):
         backup_source = []
-    result["backup_yoyos"] = [normalize_yoyo_record(item, width, height, "horizontal") for item in backup_source]
+    result["backup_yoyos"] = [normalize_yoyo_record(item) for item in backup_source]
 
     strokes = normalize_polylines(candidate, width, height)
     result["string_polylines_pixel"] = strokes
@@ -1085,6 +1067,8 @@ def approval_semantic_errors(label: dict[str, Any]) -> list[str]:
         errors.append("approved label cannot have uncertain visibility")
     if scene == "trick" and orientation not in {"normal", "horizontal"}:
         errors.append("scene_label=trick requires trick_orientation=normal or horizontal before approval")
+    if scene in {"unknown", "transition"} and orientation == "unknown":
+        errors.append("approval requires a known trick_orientation")
     if scene == "non_trick" and orientation != "not_applicable":
         errors.append("scene_label=non_trick requires trick_orientation=not_applicable")
     return errors
@@ -1109,9 +1093,6 @@ def validate_label(
 ) -> dict[str, list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
-    legacy_non_task_fields = sorted(LEGACY_NON_TASK_FIELDS.intersection(label))
-    if legacy_non_task_fields:
-        errors.append("unsupported non-task annotation fields: " + ", ".join(legacy_non_task_fields))
     unexpected_fields = sorted(set(label) - ALLOWED_LABEL_FIELDS)
     if unexpected_fields:
         errors.append("unsupported top-level annotation fields: " + ", ".join(unexpected_fields))
@@ -1197,28 +1178,23 @@ def validate_label(
         if yoyo_visibility == "not_visible" and yoyo_bbox is not None:
             errors.append(f"{name}.not_visible must not retain a bounding box")
         orientation = str(record.get("trick_orientation", "unknown"))
-        if orientation not in TRICK_ORIENTATIONS:
+        if orientation not in PRESENTATIONS:
             errors.append(f"unsupported {name}.trick_orientation")
-        presentation_orientation = str(record.get("presentation_orientation") or {"normal": "frontal", "horizontal": "edge_horizontal", "not_applicable": "unknown"}.get(orientation, "unknown"))
-        if presentation_orientation not in {"frontal", "edge_horizontal", "edge_vertical", "unknown"}:
-            errors.append(f"unsupported {name}.presentation_orientation")
-        allowed_presentation = {"normal": {"frontal", "edge_vertical"}, "horizontal": {"edge_horizontal"}, "not_applicable": {"unknown"}}.get(orientation, {"unknown"})
-        if presentation_orientation not in allowed_presentation:
+        elif record.get("presentation_orientation") not in PRESENTATIONS[orientation]:
             errors.append(f"{name}.presentation_orientation does not match trick_orientation")
     if str(label.get("scene_label", "unknown")) not in SCENE_LABELS:
         errors.append("unsupported scene_label")
-    yoyo_visibility = str(active.get("visibility", "uncertain"))
-    trick_orientation = str(active.get("trick_orientation", "unknown"))
-    strokes = label["string_polylines_pixel"]
+    strokes = label.get("string_polylines_pixel")
     valid_strokes = []
     if not isinstance(strokes, list):
         errors.append("string_polylines_pixel must be a list")
+        strokes = []
     else:
         for index, stroke in enumerate(strokes):
             valid_strokes.append(validate_points(stroke, width, height, f"string_polylines_pixel[{index}]", 2, errors, warnings))
-    masks = label.get("string_mask_polygons_pixel") or []
+    masks = label.get("string_mask_polygons_pixel")
     if not isinstance(masks, list):
-        errors.append("string_mask_polygons_pixel must be a list or null")
+        errors.append("string_mask_polygons_pixel must be a list")
         masks = []
     mask_area = 0.0
     for index, polygon in enumerate(masks):
@@ -1267,12 +1243,17 @@ def validate_label(
     observed_edge_count = 0
     yoyo_anchored = False
     anchor_threshold = max(8.0, math.hypot(width, height) * 0.08)
-    label_yoyo_bbox = (label.get("active_yoyo") or {}).get("bbox_pixel")
+    label_yoyo_bbox = active.get("bbox_pixel")
     for path_index, path_item in enumerate(path_data.get("paths") or []):
         if not isinstance(path_item, dict):
             errors.append(f"string_path.paths[{path_index}] must be an object")
             continue
-        points = validate_points(path_points(path_item, strokes), width, height, f"string_path.paths[{path_index}].points_pixel", 2, errors, warnings)
+        try:
+            raw_points = path_points(path_item, strokes)
+        except ValueError as exc:
+            errors.append(f"string_path.paths[{path_index}]: {exc}")
+            continue
+        points = validate_points(raw_points, width, height, f"string_path.paths[{path_index}].points_pixel", 2, errors, warnings)
         for endpoint_name, point_index in (("start_anchor", 0), ("end_anchor", -1)):
             anchor = str(path_item.get(endpoint_name, "unknown"))
             if anchor not in PATH_ANCHORS:
@@ -1344,7 +1325,7 @@ def command_review(args: argparse.Namespace) -> int:
     if args.role in {"geometry-critic", "final-verifier"}:
         scope.extend(["visible_geometry", "yoyo_bbox", "pixel_alignment", "gaps", "backup_yoyos"])
     if args.role != "geometry-critic":
-        scope.extend(["topology", "anchors", "scene_label"])
+        scope.extend(["topology", "anchors", "scene_label", "trick_orientation"])
     review = {
         "created_at_utc": utc_now(),
         "reviewer": args.reviewer,

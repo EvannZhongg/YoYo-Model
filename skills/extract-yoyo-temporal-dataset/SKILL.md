@@ -1,59 +1,20 @@
 ---
 name: extract-yoyo-temporal-dataset
-description: Extract fixed-size consecutive video-frame groups into a Workbench-compatible blank yoyo/string dataset with explicit temporal group metadata. Use when preparing adjacent-frame data for temporal string recognition/tracking; this skill only samples and initializes blank annotations, and does not run recognition, labeling, training, or evaluation.
+description: 按总组数或每视频组数抽取多个不重叠的短连续片段，创建 Workbench Temporal 空白标注批次，供逐帧核验和整组确认。
 ---
 
-# Extract Yoyo Temporal Dataset
+# 悠悠球 Temporal 抽帧
 
-Run the bundled script from the repository root with the project virtual
-environment. The output must be a new directory (normally under `datasets/`)
-and is never written into `datasets/1Ayoyo_training`.
-
-For one source video, request an exact number of groups. Each group contains
-`--frames-per-group` adjacent frames (default `5`):
+从仓库根目录执行，替换视频路径和输出批次名。输出必须是 `datasets/` 下的新目录。
 
 ```powershell
-& .\.venv\Scripts\python.exe `
-  skills\extract-yoyo-temporal-dataset\scripts\extract_temporal_groups.py `
-  --videos "videos\2018cyml1Apre\2018 CYML 1A Pr 2nd 周博文 Zhou Bowen.mp4" `
-  --output datasets\1Ayoyo_temporal_zhou_bowen `
-  --groups-per-video 5 `
-  --frames-per-group 5
+$py = ".\.venv\Scripts\python.exe"
+$tool = "skills/extract-yoyo-temporal-dataset/scripts/extract_temporal_groups.py"
+& $py $tool --videos videos/batch_a --output datasets/yoyo_temporal_a --groups 40 --frames-per-group 5
 ```
 
-For a directory, `--groups N` means *N groups total*; the script allocates
-them round-robin over sorted videos (one group at a time until the requested
-total is reached). Use `--groups-per-video N` when every source should receive
-the same count:
+- `--videos` 支持文件或递归目录。`--groups 40` 表示共 40 组，按视频顺序轮流分配。要求每个视频固定组数时，改用 `--groups-per-video 5`。
+- 每组默认 5 帧，至少 3 帧。按时间均匀选取互不重叠的窗口，遇到参考帧冲突时搜索可用窗口。
+- 默认排除 `datasets/1Ayoyo_training` 和 `datasets/1Ayoyo_consecutive` 的来源帧。显式传入 `--reference-dataset` 会替换整个默认列表。需要附加参考集时，重复传入两个默认路径和附加路径。
 
-```powershell
-& .\.venv\Scripts\python.exe `
-  skills\extract-yoyo-temporal-dataset\scripts\extract_temporal_groups.py `
-  --videos videos\2018cyml1Apre `
-  --output datasets\1Ayoyo_temporal_2018cyml1Apre `
-  --groups 40 `
-  --frames-per-group 5
-```
-
-The sampler chooses deterministic, evenly spaced, non-overlapping windows.
-By default it excludes frame provenance already present in both
-`datasets/1Ayoyo_training/manifest.json` and
-`datasets/1Ayoyo_consecutive/manifest.json`; repeat `--reference-dataset` to
-replace that set, or pass `--reference-dataset ""` to disable the check. It
-fails rather than silently shifting a request when there are not enough valid
-windows.
-
-Every output contains `canonical/images`, `canonical/labels`,
-`manifest.json`, `sampling_manifest.json`, `consecutive_groups.json`, and a
-`temporal_review.json` sidecar. Groups start unresolved with all sampled frames
-selected; the Workbench can retain a non-contiguous subset and requires at
-least three selected frames before confirmation.
-Labels use `agent_yoyo_string_annotation_v6` blank-state defaults. The group
-manifest is the authoritative ordered clip index: each group has a stable
-`group_id`, source hash, sequence ID, inclusive frame range, and one entry per
-frame. Read [references/data-contract.md](references/data-contract.md) when
-connecting a temporal loader or Workbench review flow.
-
-After extraction, require the command to print `"ok": true`, check the group
-and sample counts, and verify that every group's frame indices are consecutive.
-Do not hand-edit hashes, paths, or manifests.
+检查 `ok=true`、`group_count`、`sample_count` 及每组帧号。按[数据约定](references/data-contract.md)在 Workbench Temporal 页逐帧核验后确认整组。将已确认组汇总时使用 `merge-yoyo-temporal-dataset`。

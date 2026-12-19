@@ -1,74 +1,24 @@
 ---
 name: create-yoyo-blank-annotation-dataset
-description: Create or append deduplicated blank agent_yoyo_string_annotation_v6 samples from yoyo videos for the Workbench manual annotation queue. Use when preparing new annotation data without model-generated geometry or model-review decisions.
+description: 从悠悠球视频抽取去重的单帧，创建或追加 Workbench 人工标注队列。适用于按视频或按总量抽取分散的 v6 空白样本。
 ---
 
-# Create Yoyo Blank Annotation Dataset
+# 悠悠球单帧抽样
 
-Create samples under `datasets/<dataset-name>` with empty geometry and these
-manual-queue defaults:
-
-- `active_yoyo.visibility=uncertain` and `active_yoyo.not_visible_reason=null`
-- `active_yoyo.trick_orientation=normal`
-- `backup_yoyos=[]`
-- `string_visibility=partial`
-
-Use the repository virtual environment and the bundled generator. Do not call
-VLM, detection, recognition, fine-tuning, or approval workflows; this skill only
-creates blank annotation inputs.
-
-## Create a Dataset
+从仓库根目录运行。将示例中的视频路径和批次名换成任务指定的值。Workbench 在 `datasets/` 的直接子目录中发现数据集。
 
 ```powershell
-& PROJECT\.venv\Scripts\python.exe `
-  SKILL_DIR\scripts\create_blank_dataset.py `
-  --videos VIDEO_OR_DIRECTORY `
-  --dataset-name DATASET_NAME `
-  --frames-per-video 12
+$py = ".\.venv\Scripts\python.exe"
+$tool = "skills/create-yoyo-blank-annotation-dataset/scripts/create_blank_dataset.py"
+& $py $tool --videos videos/batch_a --dataset-name yoyo_frames --frames-per-video 12
 ```
 
-Use `--videos-list` for a UTF-8 file containing one video path per line. Use
-`--total-frames N` instead of `--frames-per-video` when an exact, source-balanced
-total is required. Repeat `--exclude-dataset PATH` to add reference datasets;
-use `--exclude-frame-window N` when neighboring frames from the same source
-must also be excluded.
-
-## Append Samples
-
-Append only to a dataset previously created by this skill, and stop the
-Workbench server for the operation:
+- `--videos` 接受单个文件或递归目录。指定视频清单时改用 `--videos-list videos.txt`，每行一个路径，UTF-8 编码。
+- 指定总量时用 `--total-frames 120` 替换 `--frames-per-video 12`。默认排除 `datasets/1Ayoyo_training` 和已有同类队列。可重复传 `--exclude-dataset` 增加参考集，用 `--exclude-frame-window` 排除邻帧。
+- 追加前停止 Workbench 写入，确认目标由本技能创建。只对已有批次执行以下命令。
 
 ```powershell
-& PROJECT\.venv\Scripts\python.exe `
-  SKILL_DIR\scripts\create_blank_dataset.py `
-  --videos VIDEO_OR_DIRECTORY `
-  --dataset-name EXISTING_DATASET_NAME `
-  --frames-per-video 12 --append
+& $py $tool --videos videos/batch_b --dataset-name yoyo_frames --frames-per-video 12 --append
 ```
 
-Never append to `datasets/1Ayoyo_training`. Never overwrite, rename, delete, or
-manually normalize an existing image, label, or Workbench review entry. Let the
-generator update the dataset manifest as part of the append operation. It must
-preserve existing review data and report
-`review_map_unchanged=true` plus the preserved review-entry count.
-
-## Verify
-
-Require the command result to contain `ok: true` and confirm the output has:
-
-```text
-datasets/<dataset-name>/
-|-- canonical/images/<source-group>/*.jpg
-|-- canonical/labels/<source-group>/*.json
-|-- manifest.json
-`-- sampling_manifest.json
-```
-
-The labels must use `agent_yoyo_string_annotation_v6`, contain no boxes,
-polylines, masks, or paths, and retain source/frame provenance. Select the new
-dataset directly on the Workbench data-annotation page; no import or copy step
-is needed.
-
-Do not hand-edit generated provenance, hashes, paths, labels, or manifests.
-Read [data-contract.md](references/data-contract.md) when checking schema,
-deduplication, or append compatibility.
+检查 `ok=true`、新增量、总量和拒绝原因。追加时检查 `review_map_unchanged=true` 和保留的审核数。按[数据约定](references/data-contract.md)核对样本对和来源，再在 Workbench 单帧页打开批次。

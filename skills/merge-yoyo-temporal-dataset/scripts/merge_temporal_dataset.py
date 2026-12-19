@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,7 @@ def resolve_inside(root: Path, value: str) -> Path:
     return resolved
 
 
-def selected_source(source: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+def selected_source(source: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     manifest = read_json(source / "manifest.json")
     groups = read_json(source / "consecutive_groups.json")
     review = read_json(source / "temporal_review.json")
@@ -83,16 +84,14 @@ def selected_source(source: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
         selected_keys = [str(value) for value in entry.get("selected_sample_keys") or []]
         if len(selected_keys) < MIN_FRAMES or len(set(selected_keys)) != len(selected_keys):
             raise ValueError(f"confirmed group must select at least {MIN_FRAMES} unique frames: {group_id}")
-        frames_by_key = {str(frame.get("sample_key")): frame for frame in group.get("frames") or []}
-        if not set(selected_keys).issubset(frames_by_key):
-            raise ValueError(f"confirmed group selects an unknown frame: {group_id}")
         selected_set = set(selected_keys)
         selected_frames = [frame for frame in group["frames"] if str(frame["sample_key"]) in selected_set]
+        if [frame["sample_key"] for frame in selected_frames] != selected_keys:
+            raise ValueError(f"unknown or out-of-order selected frame: {group_id}")
         indices = [int(frame["frame_index"]) for frame in selected_frames]
         if indices != sorted(set(indices)):
             raise ValueError(f"selected frame indices must be strictly increasing: {group_id}")
-        review_indices = entry.get("selected_frame_indices")
-        if review_indices is not None and [int(value) for value in review_indices] != indices:
+        if entry.get("selected_frame_indices") != indices:
             raise ValueError(f"temporal review frame indices disagree with selection: {group_id}")
         clean_group = {
             key: value for key, value in group.items()
@@ -107,24 +106,31 @@ def selected_source(source: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
             key = str(frame["sample_key"])
             record = records_by_label.get(f"canonical/labels/{key}")
             if record is None:
-                record = next((item for item in manifest.get("records") or [] if str(item.get("label", "")).endswith(key)), None)
-            if record is None:
                 raise ValueError(f"selected frame has no manifest record: {key}")
+            if (record["group_id"] != group_id or record["frame_index"] != frame["frame_index"]
+                    or record["image"] != frame["image"] or record["source_group"] != group["source_group"]
+                    or record["source_video_sha256"] != group["source_video_sha256"]):
+                raise ValueError(f"selected frame disagrees with manifest: {key}")
             label_path = resolve_inside(source, str(record["label"]))
             image_path = resolve_inside(source, str(record["image"]))
             label = read_json(label_path)
             if label.get("schema_version") != ANNOTATION_SCHEMA:
                 raise ValueError(f"unsupported label schema: {label_path}")
+            if (f"canonical/{label.get('source_image')}" != record["image"] or any(
+                label.get(field) != record[field]
+                for field in ("frame_index", "group_id", "source_group", "source_video_sha256", "image_sha256")
+            )):
+                raise ValueError(f"label disagrees with manifest: {key}")
             if sha256_file(image_path) != str(record.get("image_sha256") or "").lower():
                 raise ValueError(f"image hash mismatch: {image_path}")
             selected_records.append(dict(record))
     if not selected_groups:
         raise ValueError("source has no confirmed temporal groups")
-    return selected_records, selected_groups, manifest
+    return selected_records, selected_groups
 
 
 def existing_target(target: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    if not target.exists():
+    if not target.exists() or not any(target.iterdir()):
         return ({"schema_version": DATASET_SCHEMA, "dataset_id": target.name, "created_at_utc": utc_now(), "records": [], "generation_runs": []}, {"schema_version": GROUP_SCHEMA, "dataset_id": target.name, "created_at_utc": utc_now(), "groups": []})
     manifest = read_json(target / "manifest.json")
     groups = read_json(target / "consecutive_groups.json")
@@ -147,20 +153,11 @@ def _dataset_key(path: Path) -> str:
 
 
 def _carry_frame_reviews(
-    review_map_path: Path | None,
+    document: dict[str, Any],
     source: Path,
     target: Path,
     selected_records: list[dict[str, Any]],
-) -> dict[str, Any] | None:
-    """Build an updated map containing only existing per-frame reviews.
-
-    Group confirmation is intentionally not represented here.  The map is
-    optional (older checkouts may not have one), and selected frames without a
-    single-frame review simply remain unreviewed in the aggregate.
-    """
-    if review_map_path is None or not review_map_path.is_file():
-        return None
-    document = read_json(review_map_path)
+) -> None:
     if document.get("schema_version") != "yoyo_dataset_review_v3" or not isinstance(document.get("datasets"), dict):
         raise ValueError("review status map schema is unsupported")
     source_entry = document["datasets"].get(_dataset_key(source)) or {}
@@ -176,25 +173,42 @@ def _carry_frame_reviews(
         raise ValueError("target review status entry is invalid")
     target_samples = target_entry["samples"]
     for record in selected_records:
-        label = Path(str(record["label"]))
-        key = label.relative_to(Path("canonical/labels")).as_posix() if "canonical" in label.parts else label.as_posix()
+        label = Path(record["label"])
+        key = label.relative_to("canonical/labels").as_posix()
         review = source_samples.get(key)
-        if isinstance(review, dict) and review.get("confirmed"):
-            target_samples[key] = dict(review)
+        stat = (source / label).stat()
+        if (not isinstance(review, dict) or not review.get("confirmed")
+                or review.get("label_size_bytes") != stat.st_size
+                or review.get("label_mtime_ns") != stat.st_mtime_ns):
+            raise ValueError(f"missing or stale Workbench frame review: {key}")
+        target_samples[key] = dict(review)
     document["updated_at_utc"] = utc_now()
-    return document
+
+
+def move_directory(source: Path, destination: Path) -> None:
+    # Windows may briefly deny a directory rename just after writing its files.
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def merge(source: Path, target: Path, review_map_path: Path | None = None) -> dict[str, Any]:
     source, target = source.resolve(), target.resolve()
-    if source == target or target.is_relative_to(source):
+    if source.is_relative_to(target) or target.is_relative_to(source):
         raise ValueError("source and target must be separate dataset roots")
-    new_records, new_groups, source_manifest = selected_source(source)
+    new_records, new_groups = selected_source(source)
     old_manifest, old_groups = existing_target(target)
     if review_map_path is None:
-        candidate = Path("workbench_state/dataset_review_status.json")
-        review_map_path = candidate if candidate.is_file() else None
-    updated_review_map = _carry_frame_reviews(review_map_path, source, target, new_records)
+        review_map_path = source.parent.parent / "workbench_state" / "dataset_review_status.json"
+    review_original = review_map_path.read_bytes()
+    updated_review_map = json.loads(review_original)
+    _carry_frame_reviews(updated_review_map, source, target, new_records)
     records = [*old_manifest.get("records", []), *new_records]
     groups = [*old_groups.get("groups", []), *new_groups]
     identities: set[tuple[str, int]] = set()
@@ -214,8 +228,7 @@ def merge(source: Path, target: Path, review_map_path: Path | None = None) -> di
         raise ValueError("duplicate or empty temporal group ID")
     staging = target.parent / f".{target.name}.merge-{secrets.token_hex(8)}"
     backup: Path | None = None
-    target_existed = target.exists()
-    review_original = review_map_path.read_bytes() if updated_review_map is not None and review_map_path is not None and review_map_path.exists() else None
+    review_tmp = review_map_path.with_name(f".{review_map_path.name}.merge-{secrets.token_hex(8)}")
     staging.mkdir(parents=True)
     try:
         if target.exists():
@@ -247,58 +260,35 @@ def merge(source: Path, target: Path, review_map_path: Path | None = None) -> di
         write_json(staging / "manifest.json", merged_manifest)
         write_json(staging / "consecutive_groups.json", merged_groups)
         write_json(staging / "sampling_manifest.json", sampling)
+        write_json(review_tmp, updated_review_map)
         if target.exists():
             backup = target.parent / f".{target.name}.previous-{secrets.token_hex(8)}"
-            os.replace(target, backup)
-            try:
-                os.replace(staging, target)
-                if updated_review_map is not None and review_map_path is not None:
-                    review_tmp = review_map_path.with_name(f".{review_map_path.name}.merge-{secrets.token_hex(8)}")
-                    try:
-                        write_json(review_tmp, updated_review_map)
-                        os.replace(review_tmp, review_map_path)
-                    finally:
-                        if review_tmp.exists():
-                            review_tmp.unlink()
-                shutil.rmtree(backup)
-                backup = None
-            except Exception:
-                if backup is not None and backup.exists():
-                    if target.exists():
-                        shutil.rmtree(target)
-                    os.replace(backup, target)
-                elif not target_existed and target.exists():
-                    shutil.rmtree(target)
-                if updated_review_map is not None and review_map_path is not None:
-                    if review_original is None:
-                        if review_map_path.exists():
-                            review_map_path.unlink()
-                    else:
-                        review_map_path.write_bytes(review_original)
-                raise
-        else:
-            os.replace(staging, target)
-            if updated_review_map is not None and review_map_path is not None:
-                review_tmp = review_map_path.with_name(f".{review_map_path.name}.merge-{secrets.token_hex(8)}")
-                try:
-                    write_json(review_tmp, updated_review_map)
-                    os.replace(review_tmp, review_map_path)
-                finally:
-                    if review_tmp.exists():
-                        review_tmp.unlink()
+            move_directory(target, backup)
+        try:
+            move_directory(staging, target)
+            if review_map_path.read_bytes() != review_original:
+                raise ValueError("Workbench reviews changed during merge")
+            os.replace(review_tmp, review_map_path)
+        except BaseException:
+            if not staging.exists():
+                move_directory(target, staging)
+            if backup is not None:
+                move_directory(backup, target)
+            raise
+        if backup is not None:
+            shutil.rmtree(backup)
         return {"ok": True, "target": str(target), "added_group_count": len(new_groups), "added_sample_count": len(new_records), "group_count": len(groups), "sample_count": len(records)}
     finally:
         if staging.exists():
             shutil.rmtree(staging)
-        if backup is not None and backup.exists() and not target.exists():
-            os.replace(backup, target)
+        review_tmp.unlink(missing_ok=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     parser.add_argument("--target", default="datasets/1Ayoyo_temporal")
-    parser.add_argument("--review-map", default=None, help="Workbench review map JSON (optional)")
+    parser.add_argument("--review-map", default=None, help="Workbench review map (default: workbench_state beside datasets/)")
     args = parser.parse_args()
     try:
         result = merge(Path(args.source), Path(args.target), Path(args.review_map) if args.review_map else None)

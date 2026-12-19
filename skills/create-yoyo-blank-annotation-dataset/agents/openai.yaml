@@ -1,4 +1,4 @@
 interface:
-  display_name: "Create Yoyo Blank Dataset"
-  short_description: "Append blank frames while preserving reviews"
-  default_prompt: "Use $create-yoyo-blank-annotation-dataset to create or safely append deduplicated blank Workbench labels while preserving manual edits and human verification."
+  display_name: "悠悠球单帧抽样"
+  short_description: "从视频抽取去重单帧，创建或追加标注集并保留人工核验记录"
+  default_prompt: "使用 $create-yoyo-blank-annotation-dataset 从指定视频抽取单帧，创建或追加空白标注集，核对去重结果和审核记录。"

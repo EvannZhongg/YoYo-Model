@@ -6,9 +6,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import re
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -84,51 +84,34 @@ def load_reference_provenance(paths: list[Path]) -> set[tuple[str, int]]:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"reference manifest not found: {manifest_path}")
         document = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for record in document.get("records") or []:
-            if not isinstance(record, dict):
-                continue
-            source_hash_value = record.get("source_video_sha256")
-            frame_index = record.get("frame_index")
-            # The unified 1Ayoyo manifest keeps provenance in each label rather
-            # than repeating it in every manifest record; read that fallback.
-            if not source_hash_value or frame_index is None:
-                label_value = record.get("canonical_label") or record.get("label")
-                if label_value:
-                    label_path = Path(str(label_value))
-                    if not label_path.is_absolute():
-                        label_path = path / label_path
-                    if label_path.is_file():
-                        label = json.loads(label_path.read_text(encoding="utf-8"))
-                        source_hash_value = label.get("source_video_sha256")
-                        frame_index = label.get("frame_index")
-            if source_hash_value and frame_index is not None:
-                result.add((str(source_hash_value).lower(), int(frame_index)))
+        for record in document["records"]:
+            if "canonical_label" in record:
+                label_path = path / record["canonical_label"]
+                record = json.loads(label_path.read_text(encoding="utf-8"))
+            digest = record.get("source_video_sha256")
+            index = record.get("frame_index")
+            if not digest or index is None:
+                raise ValueError(f"missing reference frame provenance in {manifest_path}")
+            result.add((digest.lower(), int(index)))
     return result
 
 
 def allocate_counts(infos: list[dict[str, Any]], total: int | None, per_video: int | None, group_size: int) -> list[int]:
     capacities = [int(info["frame_count"]) // group_size for info in infos]
     if per_video is not None:
-        if per_video < 1:
-            raise ValueError("--groups-per-video must be positive")
         if any(per_video > capacity for capacity in capacities):
             raise ValueError(f"at least one video cannot hold {per_video} non-overlapping groups of {group_size} frames")
         return [per_video] * len(infos)
-    if total is None or total < 1:
-        raise ValueError("provide a positive --groups value or --groups-per-video")
+    assert total is not None
     if total > sum(capacities):
         raise ValueError(f"requested {total} groups but sources hold at most {sum(capacities)} groups")
     counts = [0] * len(infos)
     remaining = total
     while remaining:
-        progressed = False
         for index, capacity in enumerate(capacities):
             if counts[index] < capacity and remaining:
                 counts[index] += 1
                 remaining -= 1
-                progressed = True
-        if not progressed:
-            raise RuntimeError("could not allocate groups across sources")
     return counts
 
 
@@ -138,13 +121,8 @@ def choose_starts(frame_count: int, group_size: int, count: int, source_hash_val
         raise ValueError("video is shorter than --frames-per-group")
     starts: list[int] = []
     # Even spacing is deterministic and exposes early, middle, and late motion.
-    candidates = [round(index * max_start / max(1, count - 1)) for index in range(count)]
-    candidates = sorted(set(int(value) for value in candidates))
-    # Always retain a deterministic fallback scan: an evenly spaced candidate
-    # can be rejected by reference provenance or overlap, even when the
-    # initial candidate list already has the requested length.
-    candidates.extend(index for index in range(max_start + 1) if index not in candidates)
-    for start in candidates:
+    preferred = (round(index * max_start / max(1, count - 1)) for index in range(count))
+    for start in chain(preferred, range(max_start + 1)):
         if len(starts) >= count:
             break
         window = range(start, start + group_size)
@@ -209,15 +187,24 @@ def extract(args: argparse.Namespace) -> dict[str, Any]:
     output = Path(args.output).expanduser().resolve()
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
+    planned = []
+    seen = set()
+    for video, info, count in zip(videos, infos, counts):
+        if not count:
+            continue
+        digest = source_hash(video)
+        if digest in seen:
+            raise ValueError(f"duplicate source video: {video}")
+        seen.add(digest)
+        starts = choose_starts(info["frame_count"], args.frames_per_group, count, digest, reference)
+        planned.append((video, info, digest, starts))
     (output / "canonical" / "images").mkdir(parents=True)
     (output / "canonical" / "labels").mkdir(parents=True)
     records: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
     groups: list[dict[str, Any]] = []
-    for video, info, count in zip(videos, infos, counts):
-        digest = source_hash(video)
+    for video, info, digest, starts in planned:
         source_group = f"{clean_id(video.stem)[:64]}-{digest[:10]}"
-        starts = choose_starts(info["frame_count"], args.frames_per_group, count, digest, reference)
         cap = cv2.VideoCapture(str(video))
         if not cap.isOpened():
             raise RuntimeError(f"could not open video: {video}")
@@ -249,7 +236,7 @@ def extract(args: argparse.Namespace) -> dict[str, Any]:
                 source_groups.append({"group_id": group_id, "sequence_id": sequence_id, "start_frame": start, "end_frame": start + args.frames_per_group - 1})
         finally:
             cap.release()
-        sources.append({"source_video": str(video), "source_video_sha256": digest, "source_group": source_group, **info, "group_count": count, "groups": source_groups})
+        sources.append({"source_video": str(video), "source_video_sha256": digest, "source_group": source_group, **info, "group_count": len(starts), "groups": source_groups})
     sampling = {"schema_version": SAMPLING_SCHEMA, "created_at_utc": utc_now(), "sampling_method": "evenly_spaced_non_overlapping_consecutive_groups", "recognition_model_used": False, "videos_root": str(Path(args.videos).expanduser().resolve()), "parameters": {"frames_per_group": args.frames_per_group, "groups": args.groups, "groups_per_video": args.groups_per_video, "jpeg_quality": args.jpeg_quality, "reference_dataset": args.reference_dataset}, "source_count": len(sources), "group_count": len(groups), "record_count": len(records), "sources": sources, "records": records, "failures": []}
     sampling_path = output / "sampling_manifest.json"
     write_json(sampling_path, sampling)
@@ -286,18 +273,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--videos", required=True, help="one video file or a directory searched recursively")
     parser.add_argument("--output", required=True, help="new dataset directory, normally under datasets/")
-    parser.add_argument("--groups", type=int, help="total groups; directory inputs are allocated round-robin")
-    parser.add_argument("--groups-per-video", type=int, help="fixed group count for every source video")
+    counts = parser.add_mutually_exclusive_group(required=True)
+    counts.add_argument("--groups", type=int, help="total groups; directory inputs are allocated round-robin")
+    counts.add_argument("--groups-per-video", type=int, help="fixed group count for every source video")
     parser.add_argument("--frames-per-group", type=int, default=5)
     parser.add_argument("--jpeg-quality", type=int, default=96)
     parser.add_argument("--reference-dataset", action="append", default=None, help="dataset root whose manifest source frames are excluded; repeatable (default: datasets/1Ayoyo_training and datasets/1Ayoyo_consecutive); pass --reference-dataset \"\" to disable")
     args = parser.parse_args(argv)
-    if bool(args.groups) == bool(args.groups_per_video):
-        parser.error("provide exactly one of --groups or --groups-per-video")
-    if args.frames_per_group < 1 or args.jpeg_quality < 1 or args.jpeg_quality > 100:
-        parser.error("frames-per-group must be positive and jpeg-quality must be in [1, 100]")
-    if args.groups is not None and args.groups < 1:
-        parser.error("--groups must be positive")
+    if args.frames_per_group < 3:
+        parser.error("--frames-per-group must be at least 3")
+    if not 1 <= args.jpeg_quality <= 100:
+        parser.error("--jpeg-quality must be in [1, 100]")
+    if any(value is not None and value < 1 for value in (args.groups, args.groups_per_video)):
+        parser.error("group count must be positive")
     if args.reference_dataset is None:
         args.reference_dataset = ["datasets/1Ayoyo_training", "datasets/1Ayoyo_consecutive"]
     elif args.reference_dataset == [""]:

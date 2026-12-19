@@ -194,6 +194,7 @@ def main() -> int:
         unknown_orientation = root / "unknown-orientation.json"
         unknown_orientation_payload = json.loads(candidate.read_text(encoding="utf-8"))
         unknown_orientation_payload["active_yoyo"]["trick_orientation"] = "unknown"
+        unknown_orientation_payload["active_yoyo"]["presentation_orientation"] = "unknown"
         unknown_orientation.write_text(json.dumps(unknown_orientation_payload), encoding="utf-8")
         run("apply", "--label", str(label), "--candidate", str(unknown_orientation), "--actor", "orientation-gate-test")
         orientation_review = run(
@@ -267,6 +268,19 @@ def main() -> int:
         assert (review_dir / "frame_0001_detail.jpg").exists()
         assert (review_dir / "frame_0001_render.json").exists()
 
+        damaged = json.loads(label.read_text(encoding="utf-8"))
+        damaged["string_mask_polygons_pixel"] = None
+        del damaged["string_polylines_pixel"]
+        damaged["string_path"]["paths"][0]["line_index"] = 99
+        invalid = root / "invalid"
+        invalid.mkdir()
+        (invalid / "broken.json").write_text(json.dumps(damaged), encoding="utf-8")
+        run("audit", "--labels", str(invalid), "--strict", expected=1)
+        report = (invalid / "audit.json").read_text(encoding="utf-8")
+        assert "string_mask_polygons_pixel must be a list" in report
+        assert "string_polylines_pixel must be a list" in report
+        assert "invalid path line_index" in report
+
         pre_audit = run("audit", "--labels", str(project / "labels"), "--require-approved", "--strict", expected=1)
         assert '"ok": false' in pre_audit.stdout.lower()
         run(
@@ -281,7 +295,7 @@ def main() -> int:
         approved = json.loads(label.read_text(encoding="utf-8"))
         assert approved["review_status"] == "approved"
         assert len(approved["quality"]["reviews"]) == 1
-        assert {"visible_geometry", "yoyo_bbox", "scene_label"} <= set(approved["quality"]["reviews"][0]["review_scope"])
+        assert {"visible_geometry", "yoyo_bbox", "scene_label", "trick_orientation"} <= set(approved["quality"]["reviews"][0]["review_scope"])
         run("audit", "--labels", str(project / "labels"), "--require-approved", "--strict")
         run("render", "--label", str(label), "--output", str(review_dir))
         final_render = json.loads((review_dir / "frame_0001_render.json").read_text(encoding="utf-8"))

@@ -24,9 +24,14 @@ MODES = ("append-isolated", "strict-eval")
 BASELINE_TOKEN = "{baseline_manifest}"
 PROTECTED_CANONICAL_TOKEN = "{protected_canonical}"
 REVIEW_SCHEMA_VERSION = "yoyo_dataset_review_v3"
-PLAN_SCHEMA_VERSION = "leakage_safe_incremental_plan_v2"
+PLAN_SCHEMA_VERSION = "leakage_safe_incremental_plan_v3"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
-VALID_ORIENTATIONS = ("normal", "horizontal", "not_applicable")
+PRESENTATION_TO_TRICK = {
+    "frontal": "normal", "edge_vertical": "normal",
+    "edge_horizontal": "horizontal", "unknown": "not_applicable",
+}
+YOYO_FLAGS = ("yoyo_positive", "yoyo_negative", "yoyo_ignored")
+TASK_FIELDS = (*YOYO_FLAGS, "trick_orientation", "presentation_orientation", "string_positive", "string_visibility")
 VALID_STRING_VISIBILITY = ("visible", "partial", "not_visible")
 FEATURES = (
     "samples",
@@ -34,10 +39,12 @@ FEATURES = (
     "yoyo_negative",
     "string_positive",
     "string_negative",
-    *(f"orientation:{value}" for value in VALID_ORIENTATIONS),
+    *(f"orientation:{value}" for value in sorted(set(PRESENTATION_TO_TRICK.values()))),
+    *(f"presentation:{value}" for value in PRESENTATION_TO_TRICK),
     *(f"string_visibility:{value}" for value in VALID_STRING_VISIBILITY),
 )
 NON_TASK_FIELDS = {
+    "dataset_management",
     "hands",
     "hands_pixel",
     "hands_2d",
@@ -104,33 +111,25 @@ def _target_ratios(raw: dict[str, Any]) -> dict[str, float]:
 
 
 def _task_labels(record: dict[str, Any], index: int) -> dict[str, Any]:
-    orientation = record.get("trick_orientation")
-    if orientation not in VALID_ORIENTATIONS:
-        raise ContractError(
-            f"records[{index}].trick_orientation must be one of {VALID_ORIENTATIONS}"
-        )
+    presentation = record.get("presentation_orientation")
+    if presentation not in PRESENTATION_TO_TRICK or PRESENTATION_TO_TRICK[presentation] != record.get("trick_orientation"):
+        raise ContractError(f"records[{index}].presentation_orientation disagrees with trick_orientation")
+    for field in (*YOYO_FLAGS, "string_positive"):
+        if not isinstance(record.get(field), bool):
+            raise ContractError(f"records[{index}].{field} must be boolean")
+    if sum(record[field] for field in YOYO_FLAGS) != 1:
+        raise ContractError(f"records[{index}] must have exactly one yoyo detection status")
     string_visibility = record.get("string_visibility")
     if string_visibility not in VALID_STRING_VISIBILITY:
         raise ContractError(
             f"records[{index}].string_visibility must be one of {VALID_STRING_VISIBILITY}"
         )
-    yoyo_positive = record.get("yoyo_positive")
-    string_positive = record.get("string_positive")
-    if not isinstance(yoyo_positive, bool):
-        raise ContractError(f"records[{index}].yoyo_positive must be boolean")
-    if not isinstance(string_positive, bool):
-        raise ContractError(f"records[{index}].string_positive must be boolean")
     expected_string_positive = string_visibility in {"visible", "partial"}
-    if string_positive != expected_string_positive:
+    if record["string_positive"] != expected_string_positive:
         raise ContractError(
             f"records[{index}].string_positive disagrees with string_visibility"
         )
-    return {
-        "trick_orientation": orientation,
-        "yoyo_positive": yoyo_positive,
-        "string_positive": string_positive,
-        "string_visibility": string_visibility,
-    }
+    return {field: record[field] for field in TASK_FIELDS}
 
 
 def _manifest_view(path: Path, raw: dict[str, Any]) -> ManifestView:
@@ -220,10 +219,11 @@ def _record_features(record: dict[str, Any]) -> Counter[str]:
         {
             "samples": 1,
             "yoyo_positive": int(record["yoyo_positive"]),
-            "yoyo_negative": int(not record["yoyo_positive"]),
+            "yoyo_negative": int(record["yoyo_negative"]),
             "string_positive": int(record["string_positive"]),
             "string_negative": int(not record["string_positive"]),
-            f"orientation:{record['trick_orientation']}": 1,
+            f"orientation:{record['trick_orientation']}": int(not record["yoyo_ignored"]),
+            f"presentation:{record['presentation_orientation']}": int(not record["yoyo_ignored"]),
             f"string_visibility:{record['string_visibility']}": 1,
         }
     )
@@ -437,10 +437,7 @@ def build_incremental_plan(
                 "source_group": record["source_group"],
                 "split": fixed_assignment[record["source_group"]],
                 "image_sha256": image_hash,
-                "trick_orientation": record["trick_orientation"],
-                "yoyo_positive": record["yoyo_positive"],
-                "string_positive": record["string_positive"],
-                "string_visibility": record["string_visibility"],
+                **{field: record[field] for field in TASK_FIELDS},
             }
             for image_hash, record in sorted(candidate.records_by_hash.items())
         ],
@@ -486,15 +483,7 @@ def verify_manifests(
                 moved_hashes.append(image_hash)
             if new_record["source_group"] != old_record["source_group"]:
                 regrouped_hashes.append(image_hash)
-            if any(
-                new_record[field] != old_record[field]
-                for field in (
-                    "trick_orientation",
-                    "yoyo_positive",
-                    "string_positive",
-                    "string_visibility",
-                )
-            ):
+            if any(new_record[field] != old_record[field] for field in TASK_FIELDS):
                 relabeled_hashes.append(image_hash)
     if missing_hashes:
         errors.append(f"{len(missing_hashes)} existing image hashes are missing")
@@ -666,15 +655,6 @@ def _record_label_paths(
     return result
 
 
-def _stable_label_value(path: Path) -> dict[str, Any]:
-    return _read_json(path)
-
-
-def _present_non_task_fields(path: Path) -> set[str]:
-    value = _read_json(path)
-    return NON_TASK_FIELDS.intersection(value) | ({"dataset_management"} if "dataset_management" in value else set())
-
-
 def _label_key(path: Path, dataset_root: Path) -> str:
     labels_root = (dataset_root / "canonical" / "labels").resolve()
     try:
@@ -726,33 +706,14 @@ def _verify_protected_labels(
     old_labels: dict[str, Path],
     new_labels: dict[str, Path],
 ) -> dict[str, int]:
-    changed = [
-        image_hash
-        for image_hash, old_path in old_labels.items()
-        if image_hash not in new_labels
-        or _stable_label_value(old_path) != _stable_label_value(new_labels[image_hash])
-    ]
-    if changed:
-        preview = ", ".join(changed[:5])
-        raise ContractError(
-            f"protected canonical label content changed for {len(changed)} existing images: {preview}"
-        )
-    residual = {
-        image_hash: sorted(_present_non_task_fields(path))
-        for image_hash, path in new_labels.items()
-        if _present_non_task_fields(path)
-    }
-    if residual:
-        preview = ", ".join(f"{key}:{'/'.join(value)}" for key, value in list(residual.items())[:5])
-        raise ContractError(
-            f"rebuilt canonical labels retain unsupported non-task fields for {len(residual)} images: {preview}"
-        )
-    return {
-        "non_task_fields_removed_label_count": sum(
-            bool(_present_non_task_fields(path)) for path in old_labels.values()
-        ),
-        "non_task_field_residual_count": 0,
-    }
+    for image_hash, path in new_labels.items():
+        label = _read_json(path)
+        residual = NON_TASK_FIELDS.intersection(label)
+        if residual:
+            raise ContractError(f"unsupported non-task fields in {path}: {sorted(residual)}")
+        if image_hash in old_labels and _read_json(old_labels[image_hash]) != label:
+            raise ContractError(f"protected canonical label content changed: {image_hash}")
+    return {"non_task_field_residual_count": 0}
 
 
 def _rebind_reviews(

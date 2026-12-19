@@ -1,59 +1,7 @@
-# Temporal extraction contract
+# Temporal 抽帧数据约定
 
-The extractor intentionally mirrors the blank annotation contract used by
-`create-yoyo-consecutive-blank-annotation-dataset`, while allowing multiple
-groups per source video.
-
-## Layout
-
-```text
-DATASET/
-├─ canonical/images/<source_group>/<sequence_id>_frame_<index>-<hash>.jpg
-├─ canonical/labels/<source_group>/<same-name>.json
-├─ manifest.json
-├─ sampling_manifest.json
-├─ consecutive_groups.json
-└─ temporal_review.json
-```
-
-`manifest.json` uses `yoyo_consecutive_annotation_dataset_v1`. Its `records`
-array is one-to-one with image/label files and includes `group_id`, source
-video SHA-256, frame index, and image SHA-256. `sampling_manifest.json` uses
-`agent_video_sampling_v1` and records the command parameters and source
-metadata. No recognition model is used.
-
-Unless overridden, provenance checks read both `datasets/1Ayoyo_training` and
-`datasets/1Ayoyo_consecutive`; the extractor also understands the unified
-dataset's older manifests whose source hash is stored in the referenced label.
-
-`consecutive_groups.json` uses `yoyo_consecutive_groups_v1`. Each group owns
-an ordered `frames` array. A frame's `sample_key` is relative to
-`canonical/labels`; `image` is relative to the dataset root. The inclusive
-`selected_start_frame` and `selected_end_frame` must cover exactly the frame
-indices listed in `frames`.
-
-`temporal_review.json` uses `yoyo_temporal_review_v1` and is mutable Workbench
-state. Each group stores `status`, `selected_sample_keys`, and matching
-`selected_frame_indices`; confirmation requires at least three unique selected
-frames, while gaps are allowed. Group status is a promotion gate and is not
-copied into the aggregate dataset.
-
-## Blank label state
-
-Labels are `agent_yoyo_string_annotation_v6` with provenance, image size/hash,
-`sequence_id`, and `group_id` filled in. Geometry is empty; `active_yoyo` is
-initialized as uncertain with a review-needed null box, `string_visibility` is
-`partial`, `string_review_status` is `unresolved`, and `backup_yoyos` is empty.
-These values are queue defaults, not training truth, and must be reviewed
-before training.
-
-## Temporal loader guidance
-
-Use `consecutive_groups.json` rather than sorting filenames. A loader should
-read each group's frames in listed order, preserve the source frame indices,
-and treat a group as one sample unit when splitting train/validation/test.
-Never split adjacent members of one group across partitions. For a model that
-learns whether to trust current visual evidence or history, expose the frame
-offset (0…`frames_per_group`−1) and optionally the preceding predicted mask or
-centerline as an input feature; do not convert LK output into ground truth
-without an independently reviewed target.
+- `manifest.json` 使用 `yoyo_consecutive_annotation_dataset_v1`，每帧记录 `group_id`、`source_group`、视频 SHA-256、原始帧号、图像 SHA-256 及图像和标签相对路径。
+- `sampling_manifest.json` 使用 `agent_video_sampling_v1`，记录采样参数、来源和组内偏移。去重键是视频 SHA-256 和原始帧号。训练集 v7 从 `canonical_label` 读取这两项，连续集直接读取清单记录。缺少来源信息时停止。
+- `canonical/images` 与 `canonical/labels` 一一对应。标签使用 `agent_yoyo_string_annotation_v6`，主球可见性为 `uncertain`，球框为 `null`，备用球、像素折线、掩码和路径列表为空，绳线待审核。
+- `consecutive_groups.json` 使用 `yoyo_consecutive_groups_v1`，每组的 `frames` 按帧号排列。`sample_key` 相对 `canonical/labels`。同一视频的多个组共享 `source_group`。
+- `temporal_review.json` 使用 `yoyo_temporal_review_v1`。新组为 `unresolved`，初始列表包含整组。核验人员通过 `temporal.review` 确认单帧，再用 `temporal.group-review` 确认整组。工作台按顺序写入所有当前有效的已核验帧，至少 3 帧，允许跳帧。修改后重新核验并确认。

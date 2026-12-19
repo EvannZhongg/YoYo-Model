@@ -36,7 +36,7 @@ Temporal 的图片与标注预取缓存各保留最多 5 项，重新安装组�
 `tmp/open.json`：
 
 ```json
-{"dataset_path":"datasets/1Ayoyo_dataset"}
+{"dataset_path":"datasets/1Ayoyo_training"}
 ```
 
 `actions` 返回每个操作的参数签名。`call` 将输入 JSON 对象作为关键字参数传给业务函数；`--input -` 从标准输入读取。成功时标准输出为 `{"ok":true,"result":...}`，退出码为 0；失败时标准错误输出为 `{"ok":false,"error":"..."}`，退出码为 1。

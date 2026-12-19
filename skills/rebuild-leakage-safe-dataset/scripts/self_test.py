@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rebuild_leakage_safe import ContractError, load_manifest, main, sha256_file, verify_manifests
+from rebuild_leakage_safe import ContractError, _record_features, load_manifest, main, sha256_file, verify_manifests
 
 
 def digest(index: int) -> str:
@@ -33,7 +33,10 @@ def manifest(assignments: dict[str, list[str]], records: list[tuple[str, str, in
                 "split": split,
                 "image_sha256": digest(index),
                 "trick_orientation": "normal",
+                "presentation_orientation": "frontal",
                 "yoyo_positive": True,
+                "yoyo_negative": False,
+                "yoyo_ignored": False,
                 "string_positive": True,
                 "string_visibility": "visible",
             }
@@ -232,7 +235,7 @@ class LeakageSafeRebuildTests(unittest.TestCase):
                     "baseline=Path(sys.argv[2])",
                     "value=json.loads(baseline.read_text(encoding='utf-8'))",
                     "value['split_policy']['source_groups']['train'].append('train-b')",
-                    f"value['records'].append({{'source_group':'train-b','split':'train','image_sha256':'{digest(4)}','trick_orientation':'normal','yoyo_positive':True,'string_positive':True,'string_visibility':'visible'}})",
+                    f"value['records'].append({{'source_group':'train-b','split':'train','image_sha256':'{digest(4)}','trick_orientation':'normal','presentation_orientation':'frontal','yoyo_positive':True,'yoyo_negative':False,'yoyo_ignored':False,'string_positive':True,'string_visibility':'visible'}})",
                     "active.write_text(json.dumps(value),encoding='utf-8')",
                 )
             ),
@@ -295,7 +298,6 @@ class LeakageSafeRebuildTests(unittest.TestCase):
         self.assertEqual(review["reviewer"], "human")
         saved_report = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(saved_report["review_entry_count_rebound"], 1)
-        self.assertEqual(saved_report["non_task_fields_removed_label_count"], 0)
         self.assertEqual(saved_report["non_task_field_residual_count"], 0)
 
     def test_plain_run_rejects_dataset_with_canonical_labels(self) -> None:
@@ -431,9 +433,18 @@ class LeakageSafeRebuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "disagrees"):
             load_manifest(self.write("inconsistent-label.json", value))
 
+    def test_ignored_detection_keeps_only_string_supervision(self) -> None:
+        record = self.baseline_value["records"][0]
+        record.update(yoyo_positive=False, yoyo_ignored=True)
+        features = _record_features(record)
+        self.assertEqual(features["yoyo_negative"], 0)
+        self.assertEqual(features["orientation:normal"], 0)
+        self.assertEqual(features["presentation:frontal"], 0)
+        self.assertEqual(features["string_positive"], 1)
+
     def test_reports_existing_image_task_label_change(self) -> None:
         value = json.loads(json.dumps(self.baseline_value))
-        value["records"][0]["trick_orientation"] = "horizontal"
+        value["records"][0]["presentation_orientation"] = "edge_vertical"
 
         result = self.verify(value)
 
@@ -457,7 +468,7 @@ class LeakageSafeRebuildTests(unittest.TestCase):
             ],
         )
         for record in value["records"][3:]:
-            record["trick_orientation"] = "horizontal"
+            record.update(trick_orientation="horizontal", presentation_orientation="edge_horizontal")
 
         result = self.verify(value)
 
@@ -489,19 +500,16 @@ class LeakageSafeRebuildTests(unittest.TestCase):
                 ("new-negative", "train", 15),
             ],
         )
-        for value, task_labels in zip(baseline_value["records"], labels, strict=True):
-            value.update(dict(zip(
-                ("trick_orientation", "yoyo_positive", "string_positive", "string_visibility"),
-                task_labels,
-                strict=True,
-            )))
-        candidate_labels = (*labels, *labels)
-        for value, task_labels in zip(candidate_value["records"], candidate_labels, strict=True):
-            value.update(dict(zip(
-                ("trick_orientation", "yoyo_positive", "string_positive", "string_visibility"),
-                task_labels,
-                strict=True,
-            )))
+        for dataset, rows in ((baseline_value, labels), (candidate_value, labels * 2)):
+            for value, (orientation, positive, string_positive, visibility) in zip(dataset["records"], rows, strict=True):
+                value.update(
+                    trick_orientation=orientation,
+                    presentation_orientation={"normal": "frontal", "horizontal": "edge_horizontal", "not_applicable": "unknown"}[orientation],
+                    yoyo_positive=positive,
+                    yoyo_negative=not positive,
+                    string_positive=string_positive,
+                    string_visibility=visibility,
+                )
         baseline = self.write("label-baseline.json", baseline_value)
         candidate = self.write("label-candidate.json", candidate_value)
         output = self.root / "label-plan.json"
