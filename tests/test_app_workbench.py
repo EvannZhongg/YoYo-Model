@@ -1,9 +1,12 @@
 import fnmatch
 import json
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+import av
 
 from app import create_demo, run_video_tracking
 from config import STRING_TRACKING_CONFIG, TRACKING_CONFIG
@@ -20,9 +23,27 @@ from workbench.score_annotation import (
     load_score_annotation_session,
     resolve_score_video_source,
     save_score_annotation,
+    source_timeline,
     validate_score_annotation,
 )
 from workbench.tracking import tracking_review_gallery
+
+
+def write_score_video(path, pts, rate):
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("libx264", rate=rate)
+        stream.codec_context.width = stream.codec_context.height = 32
+        stream.codec_context.time_base = 1 / rate
+        for timestamp in pts:
+            frame = av.VideoFrame(32, 32, "yuv420p")
+            frame.pts = timestamp
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+
+SCORE_TIMELINE = {"first_pts": 0, "step_pts": 1, "time_base": [1, 50], "frame_count": 300}
 
 
 class UnifiedWorkbenchTests(unittest.TestCase):
@@ -50,12 +71,60 @@ class UnifiedWorkbenchTests(unittest.TestCase):
         self.assertTrue(fnmatch.fnmatch("match.MOV", pattern))
         self.assertFalse(fnmatch.fnmatch("match.avi", pattern))
 
+    def test_score_timeline_uses_decoded_presentation_timestamps(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "contest.mp4"
+            rate = Fraction(60000, 1001)
+            write_score_video(path, range(8), rate)
+            basis = source_timeline(path)
+            self.assertEqual(basis["frame_count"], 8)
+            self.assertEqual(basis["step_pts"] * Fraction(*basis["time_base"]), 1 / rate)
+
+            pts = [0, 1, 3, 4, 8]
+            write_score_video(path, pts, Fraction(50))
+            basis = source_timeline(path)
+            self.assertEqual(basis["frame_count"], len(pts))
+            times = [p * Fraction(*basis["time_base"]) for p in basis["pts"]]
+            self.assertEqual(times[:-1], [Fraction(p, 50) for p in pts])
+            self.assertGreater(times[-1], times[-2])
+
+    def test_score_frame_bounds_and_variable_timeline(self):
+        document = {
+            "schema_version": SCHEMA_VERSION,
+            "video": {"source_path": "videos/contest.mp4", "timeline": {
+                "time_base": [1, 1000], "frame_count": 3, "pts": [50, 70, 110, 130],
+            }},
+            "competition": {"division": "1A"},
+            "annotator": {"judge": "judge1"},
+            "events": [],
+            "scene_intervals": [{"start_frame_index": 2, "end_frame_index": 3, "scene_type": "irrelevant_scene"}],
+            "excluded_intervals": [],
+            "serve_receive_events": [{
+                "marker": {"track": "serve_receive", "type": "begin"},
+                "timing": {"evidence_start_frame_index": 0, "anchor_frame_index": 1,
+                           "evidence_end_frame_index": 2, "anchor_source": "manual"},
+            }],
+        }
+        validate_score_annotation(document)
+        timing = document["serve_receive_events"][0]["timing"]
+        for invalid in (3, 2.0, True, -1):
+            timing["evidence_end_frame_index"] = invalid
+            with self.assertRaisesRegex(ValueError, "evidence_end"):
+                validate_score_annotation(document)
+        timing["evidence_end_frame_index"] = 2
+        for pts in ([50, 70, 110], [50, 70, 70, 130], [50, 70, 110, 90]):
+            document["video"]["timeline"]["pts"] = pts
+            with self.assertRaisesRegex(ValueError, "timeline.pts"):
+                validate_score_annotation(document)
+
     def test_score_annotation_disk_storage_round_trip_and_delete(self):
         document = {
             "schema_version": SCHEMA_VERSION,
+            "serve_receive_events": [],
             "annotation_id": "annotation-1",
             "revision": 1,
             "video": {
+                "timeline": SCORE_TIMELINE,
                 "file_name": "contest.mp4",
                 "browser_identity": "contest.mp4:12345:1700000000000",
                 "source_path": "videos/contest.mp4",
@@ -64,15 +133,15 @@ class UnifiedWorkbenchTests(unittest.TestCase):
             "annotator": {"judge": "judge2"},
             "scene_intervals": [{
                 "scene_interval_id": "scene-1",
-                "start_s": 0.0,
-                "end_s": 2.5,
+                "start_frame_index": 0,
+                "end_frame_index": 125,
                 "scene_type": "irrelevant_scene",
             }],
             "events": [],
             "excluded_intervals": [{
                 "exclusion_id": "excluded-1",
-                "start_s": 4.0,
-                "end_s": 5.5,
+                "start_frame_index": 200,
+                "end_frame_index": 275,
                 "reason": "defocus",
                 "training_eligible": False,
             }],
@@ -106,13 +175,15 @@ class UnifiedWorkbenchTests(unittest.TestCase):
             video_dir = root / "videos"
             video_dir.mkdir()
             video_path = video_dir / "contest.mp4"
-            video_path.write_bytes(b"score-video")
+            write_score_video(video_path, range(6), Fraction(50))
             modified_ms = int(video_path.stat().st_mtime * 1000)
             document = {
                 "schema_version": SCHEMA_VERSION,
+                "serve_receive_events": [],
                 "annotation_id": "annotation-source",
                 "revision": 1,
                 "video": {
+                    "timeline": source_timeline(video_path),
                     "file_name": video_path.name,
                     "file_size_bytes": video_path.stat().st_size,
                     "last_modified_ms": modified_ms,
@@ -134,9 +205,12 @@ class UnifiedWorkbenchTests(unittest.TestCase):
                 saved = save_score_annotation(document)
                 self.assertEqual(
                     resolve_score_video_source(document["video"]),
-                    "videos/contest.mp4",
+                    {"source_path": "videos/contest.mp4", "timeline": document["video"]["timeline"]},
                 )
                 session = load_score_annotation_session(saved["storage_key"])
+                video_path.write_bytes(b"changed video")
+                with self.assertRaisesRegex(ValueError, "源视频已变更"):
+                    load_score_annotation_session(saved["storage_key"])
 
             self.assertEqual(Path(session["video_path"]), video_path.resolve())
             set_static_paths.assert_called_once_with(paths=[video_path.resolve()])
@@ -144,6 +218,7 @@ class UnifiedWorkbenchTests(unittest.TestCase):
     def test_score_annotation_requires_managed_video_source_path(self):
         document = {
             "schema_version": SCHEMA_VERSION,
+            "serve_receive_events": [],
             "video": {},
             "competition": {"division": "1A"},
             "annotator": {"judge": "judge1"},
@@ -159,23 +234,25 @@ class UnifiedWorkbenchTests(unittest.TestCase):
     def test_score_annotation_schema_accepts_complete_overlapping_intervals(self):
         document = {
             "schema_version": SCHEMA_VERSION,
-            "video": {"source_path": "videos/contest.mp4"},
+            "serve_receive_events": [],
+            "excluded_intervals": [],
+            "video": {"timeline": SCORE_TIMELINE, "source_path": "videos/contest.mp4"},
             "competition": {"division": "1A"},
             "annotator": {"judge": "judge1"},
             "scene_intervals": [{
                 "scene_interval_id": "scene-1",
-                "start_s": 0.0,
-                "end_s": 1.0,
+                "start_frame_index": 0,
+                "end_frame_index": 50,
                 "scene_type": "player_entry_exit",
             }],
             "events": [
                 {
                     "label": {"family": "positive", "score_delta": 7},
-                    "timing": {"evidence_start_s": 1.0, "anchor_s": 2.5, "evidence_end_s": 3.0, "anchor_source": "manual"},
+                    "timing": {"evidence_start_frame_index": 50, "anchor_frame_index": 125, "evidence_end_frame_index": 150, "anchor_source": "manual"},
                 },
                 {
                     "label": {"family": "major_penalty", "penalty_type": "disassembly", "score_delta": -5},
-                    "timing": {"evidence_start_s": 2.8, "anchor_s": 3.2, "evidence_end_s": 4.0, "anchor_source": "evidence_end_default"},
+                    "timing": {"evidence_start_frame_index": 140, "anchor_frame_index": 160, "evidence_end_frame_index": 200, "anchor_source": "evidence_end_default"},
                 },
             ],
         }
@@ -190,15 +267,16 @@ class UnifiedWorkbenchTests(unittest.TestCase):
     def test_score_annotation_schema_validates_training_exclusions(self):
         document = {
             "schema_version": SCHEMA_VERSION,
-            "video": {"source_path": "videos/contest.mp4"},
+            "serve_receive_events": [],
+            "video": {"timeline": SCORE_TIMELINE, "source_path": "videos/contest.mp4"},
             "competition": {"division": "1A"},
             "annotator": {"judge": "judge1"},
             "scene_intervals": [],
             "events": [],
             "excluded_intervals": [{
                 "exclusion_id": "excluded-1",
-                "start_s": 1.0,
-                "end_s": 2.0,
+                "start_frame_index": 50,
+                "end_frame_index": 100,
                 "reason": "defocus",
                 "training_eligible": False,
             }],
@@ -209,21 +287,22 @@ class UnifiedWorkbenchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "training_eligible"):
             validate_score_annotation(document)
         document["excluded_intervals"][0]["training_eligible"] = False
-        document["excluded_intervals"][0]["end_s"] = 1.0
-        with self.assertRaisesRegex(ValueError, "start_s < end_s"):
+        document["excluded_intervals"][0]["end_frame_index"] = 50
+        with self.assertRaisesRegex(ValueError, "start_frame_index < end_frame_index"):
             validate_score_annotation(document)
 
     def test_score_annotation_schema_validates_scene_intervals(self):
         document = {
             "schema_version": SCHEMA_VERSION,
-            "video": {"source_path": "videos/contest.mp4"},
+            "serve_receive_events": [],
+            "video": {"timeline": SCORE_TIMELINE, "source_path": "videos/contest.mp4"},
             "competition": {"division": "1A"},
             "annotator": {"judge": "judge1"},
             "events": [],
             "scene_intervals": [{
                 "scene_interval_id": "scene-1",
-                "start_s": 1.0,
-                "end_s": 2.0,
+                "start_frame_index": 50,
+                "end_frame_index": 100,
                 "scene_type": "player_entry_exit",
             }],
             "excluded_intervals": [],
@@ -234,20 +313,21 @@ class UnifiedWorkbenchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scene_type"):
             validate_score_annotation(document)
         document["scene_intervals"][0]["scene_type"] = "irrelevant_scene"
-        document["scene_intervals"][0]["end_s"] = 1.0
-        with self.assertRaisesRegex(ValueError, "start_s < end_s"):
+        document["scene_intervals"][0]["end_frame_index"] = 50
+        with self.assertRaisesRegex(ValueError, "start_frame_index < end_frame_index"):
             validate_score_annotation(document)
 
     def test_score_annotation_schema_rejects_anchor_outside_evidence(self):
         document = {
             "schema_version": SCHEMA_VERSION,
-            "video": {"source_path": "videos/contest.mp4"},
+            "serve_receive_events": [],
+            "video": {"timeline": SCORE_TIMELINE, "source_path": "videos/contest.mp4"},
             "competition": {"division": "5A"},
             "annotator": {"judge": "judge1"},
             "scene_intervals": [],
             "events": [{
                 "label": {"family": "negative", "score_delta": -2},
-                "timing": {"evidence_start_s": 3.0, "anchor_s": 2.0, "evidence_end_s": 4.0},
+                "timing": {"evidence_start_frame_index": 150, "anchor_frame_index": 100, "evidence_end_frame_index": 200},
             }],
         }
 
@@ -257,16 +337,17 @@ class UnifiedWorkbenchTests(unittest.TestCase):
     def test_score_annotation_schema_rejects_invalid_anchor_source(self):
         document = {
             "schema_version": SCHEMA_VERSION,
-            "video": {"source_path": "videos/contest.mp4"},
+            "serve_receive_events": [],
+            "video": {"timeline": SCORE_TIMELINE, "source_path": "videos/contest.mp4"},
             "competition": {"division": "1A"},
             "annotator": {"judge": "judge1"},
             "scene_intervals": [],
             "events": [{
                 "label": {"family": "positive", "score_delta": 2},
                 "timing": {
-                    "evidence_start_s": 1.0,
-                    "anchor_s": 2.0,
-                    "evidence_end_s": 2.0,
+                    "evidence_start_frame_index": 50,
+                    "anchor_frame_index": 100,
+                    "evidence_end_frame_index": 100,
                     "anchor_source": "automatic",
                 },
             }],

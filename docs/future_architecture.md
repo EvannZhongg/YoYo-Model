@@ -18,11 +18,11 @@
 
 Element Token 是模型内部的连续向量，不等同于动作名称。未知或自创动作可以作为未命名元素参与表示学习。`score_delta` 是特定规则和当前标注下的记分事件，不能直接解释为跨规则的客观技术价值；整场分数也不能默认等于元素分数简单求和。
 
-当前系统已经具备悠悠球检测、细绳分割、方向分类、短时跟踪和 `yoyo_score_annotation_v2` 评分事件。当前数据仍以稀疏图像和连续评估片段为主，不能直接视为完整的元素语料。实现 Tokenizer 前，必须先完成视频 hash、时间轴和逐帧感知运行的对齐。
+当前系统已经具备悠悠球检测、细绳分割、方向分类、短时跟踪和 `yoyo_score_annotation_v3` 评分事件。当前数据仍以稀疏图像和连续评估片段为主，不能直接视为完整的元素语料。实现 Tokenizer 前，必须先完成视频 hash、时间轴和逐帧感知运行的对齐。
 
 ## 2. Element/Event 定义
 
-当前标注已经定义了元素事件，不需要再由 Score Head 判断候选是否“存在”。对每一条 score v2 事件，定义：
+当前标注已经定义了元素事件，不需要再由 Score Head 判断候选是否“存在”。对每一条 score v3 事件，定义：
 
 \[
 E_i=(start_i,end_i,score\_delta_i)
@@ -133,7 +133,7 @@ Tokenizer 拆成三个可独立评估的模块。
 
 ### 5.1 Boundary Detector
 
-`yoyo_score_annotation_v2` 已提供真实事件的 `evidence_start/end`、anchor、秒值和帧索引，可作为第一版边界监督。仅在完整审阅且标注穷举的窗口内，区间外帧才构成 Background/Non-element 负例；其他未覆盖帧标为 `unlabeled/ignore`。`serve_receive_events`、场景区间和排除区间是上下文或不可训练区间，不是自动生成的技术元素。
+`yoyo_score_annotation_v3` 以源视频帧索引记录真实事件的 evidence 起止和 anchor，秒值由 `video.timeline` 换算，可作为第一版边界监督。仅在完整审阅且标注穷举的窗口内，区间外帧才构成 Background/Non-element 负例；其他未覆盖帧标为 `unlabeled/ignore`。`serve_receive_events`、场景区间和排除区间是上下文或不可训练区间，不是自动生成的技术元素。
 
 模型输入 Frame Embedding 序列，输出事件起止概率 `P(start)`、`P(end)` 和 `P(element)`。其中 `P(element)` 表示当前帧位于某个已标注 Element 区间内的概率，`P(background)=1-P(element)`；未穷举审阅区域的帧不参与这两个概率的监督。解码时使用 `P(element)` 过滤起止不一致的 proposal，并加入最小/最大长度、相邻元素约束；允许生成“候选修正”供人工确认，但不得静默覆盖原始事件。边界 target 对明确切点使用尖峰或三角/Gaussian 分布，对人工重叠使用 uncertainty window；评估使用 ±2、±5、±10 帧 boundary F1、held-out 事件召回、背景误报、过切/欠切率和跨遮挡片段召回。
 
@@ -187,7 +187,7 @@ serve 与 receive 数量不一致时，不强行一一配对；应依据时间�
 
 数据 schema、字段映射和当前数据缺口以 [`align_doc.md`](align_doc.md) 为准。架构实施只规定顺序：
 
-1. 先完成视频 hash、时间轴、感知运行和 score v2 的连接审计；
+1. 先完成视频 hash、时间轴、感知运行和 score v3 的连接审计；
 2. 再建立连续单视角 Frame State，并冻结感知输入契约；
 3. 以人工元素区间训练 Boundary Head，在 held-out 完整视频上评估自动预测，再提供边界修正工具；
 4. 在稳定区间上训练 Element Token 和检索任务；
@@ -199,7 +199,7 @@ serve 与 receive 数量不一致时，不强行一一配对；应依据时间�
 
 各阶段分别报告感知、边界、元素、事件和整场指标，不用单一总分掩盖上游失败。所有 run 保存数据 manifest hash、权重 hash、输入契约版本、参数和初始化 lineage；连续帧不得跨 split，近重复图像按 `image_sha256` 去重；模型传播、插值和增强几何不能回写人工真值。
 
-MVP 只要求：输出带 provenance 的 Frame State；在 held-out 完整单视角视频上自动预测 Element 区间并与人工 evidence 比较，同时提供人工边界修正工具；检索相似历史元素；映射回 score v2 生成可审计分项结果；对未知、遮挡和证据不足片段明确要求人工复核。
+MVP 只要求：输出带 provenance 的 Frame State；在 held-out 完整单视角视频上自动预测 Element 区间并与人工 evidence 比较，同时提供人工边界修正工具；检索相似历史元素；映射回 score v3 生成可审计分项结果；对未知、遮挡和证据不足片段明确要求人工复核。
 
 长期目标仍是：
 

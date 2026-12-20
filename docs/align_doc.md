@@ -6,7 +6,7 @@
 
 方案方向可行，但不能直接用当前数据训练完整 Tokenizer。当前仓库已经有悠悠球检测、细绳分割、方向分类、短时跟踪和评分工作台；缺口在于这些结果还没有以统一视频时间轴组成可追溯的连续序列。
 
-当前评分监督只采用你的单人 `yoyo_score_annotation_v2` 标注。多裁判、多标注者和跨规则校准属于未来扩展，不是当前训练前提。视频按单视角处理，不要求多视角同步。
+当前评分监督只采用你的单人 `yoyo_score_annotation_v3` 标注。多裁判、多标注者和跨规则校准属于未来扩展，不是当前训练前提。视频按单视角处理，不要求多视角同步。
 
 ## 2. 当前能力核验
 
@@ -16,7 +16,7 @@
 | 稀疏图像集 | `datasets/1Ayoyo_training` 约 722 个样本、147 个来源组 | 适合检测/分割，不足以监督连续边界 |
 | 连续集 | `datasets/1Ayoyo_consecutive` 约 856 帧、7 个来源组 | 可验证跟踪和时序指标，不等于完整表演语料 |
 | Tracker | `video_tracking/tracker.py` 可输出悠悠球框、字符串几何、方向及质量信息 | 需要封装为版本化序列，并区分模型预测与人工真值 |
-| 评分标注 | `workbench/score_annotation.py` 校验 `yoyo_score_annotation_v2`；每条事件含 evidence 起止、anchor、帧索引和 `score_delta` | 每条 evidence 区间都是真实 Element/Event；可直接作为第一版边界和评分监督 |
+| 评分标注 | `workbench/score_annotation.py` 校验 `yoyo_score_annotation_v3`；每条事件含 evidence 起止帧、anchor 帧和 `score_delta` | 每条 evidence 区间都是真实 Element/Event；可直接作为第一版边界和评分监督 |
 | 阶段标记 | `serve_receive_events`、场景区间和排除区间独立于元素事件 | 只能作为阶段上下文或忽略区间，不能自动当作技术元素 |
 | 分值语义 | `score_delta` 是单独评价该 Element 时的离散观测值；0 不是独立类别 | Score Head 学习 raw continuous score；重复、Combo 和整场规则后置到关系/规则层 |
 
@@ -37,7 +37,7 @@
 
 ### P2：元素对齐
 
-- 从 score v2 生成不覆盖原始文件的 `element_annotation_v1`，增加内部 `element_id`、阶段窗口、边界不确定度和感知关联。
+- 从 score v3 生成不覆盖原始文件的 `element_annotation_v1`，增加内部 `element_id`、阶段窗口、边界不确定度和感知关联。
 - 对每个 Element/Event 补充完成、失败、中断、跨遮挡和 0/1/多对多关联；动作名称不是前置条件。
 - 保留 `score_delta` 原值；它是连续元素分值估计的离散观测。只有在已完整审阅且元素标注穷举的窗口内，evidence 区间外帧才是 Background/Non-element；其他未覆盖区域必须忽略，不能作为边界负例。
 - 相邻 evidence 允许短暂重叠；训练时将其转换为共享 boundary uncertainty window，原始人工 start/end 不修改。
@@ -59,4 +59,4 @@
 
 ## 5. MVP
 
-第一版交付应包括：带 provenance 的逐帧 Frame State；在 held-out、完整审阅的单视角视频窗口上自动预测 Element 区间并与人工 evidence 比较，同时提供边界修正工具；相似元素检索；映射回 score v2 的可审计分项结果；以及对未审阅、未知、遮挡、证据不足片段的人工复核提示。自动整场评分和多裁判一致性属于后续阶段。
+第一版交付应包括：带 provenance 的逐帧 Frame State；在 held-out、完整审阅的单视角视频窗口上自动预测 Element 区间并与人工 evidence 比较，同时提供边界修正工具；相似元素检索；映射回 score v3 的可审计分项结果；以及对未审阅、未知、遮挡、证据不足片段的人工复核提示。自动整场评分和多裁判一致性属于后续阶段。

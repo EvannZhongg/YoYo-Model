@@ -176,13 +176,24 @@ Agent 可通过 JSON CLI 读取和修改工作台数据，操作清单与控制�
 操作台包含：
 
 - 统一数据集训练与评估
-- 悠悠球计分事件标注（五轨剪辑式时间轴，含三条计分轨、场景轨、不可标记轨，以及 Anchor、Evidence interval、自动续标与 JSON 元数据）
+- 悠悠球计分事件标注（六轨剪辑式时间轴，含三条计分轨、发球/收球轨、场景轨、不可标记轨，以及 Anchor、Evidence interval、自动续标与 JSON 元数据）
 - 完整视频追踪和逐帧审核
 
 数据集人工确认状态独立保存在 `workbench_state/dataset_review_status.json`。
 人工确认只表示核验者看过并认可当前标注；`uncertain` 也可以核验完成，但仍不进入
 悠悠球检测和方向训练监督。
 当前 `yoyo_dataset_review_v3` 使用标签文件大小和纳秒修改时间使编辑后的确认失效。
+
+### 计分标注的源帧时间轴
+
+首次导入时，工作台通过 PyAV 逐帧读取源视频的显示时间戳（PTS）。高分辨率长视频需要等待解码完成。继续标注时直接使用会话内的时间轴。上一帧、下一帧和方向键按显示顺序移动，取当前帧使用播放位置所在帧，手填秒值和拖动边界吸附到最近的源帧。
+
+`yoyo_score_annotation_v3` 的 `video.timeline` 保存帧数 `frame_count` 和时间基 `time_base = [分子, 分母]`。帧号从 0 开始，首帧对应 0 秒。
+
+- 等间隔视频用 `first_pts + i × step_pts` 还原第 i 帧的 PTS。变间隔视频直接读取 `pts[i]`，数组末项是末帧结束边界。
+- 第 i 帧的相对秒值为 `(PTS[i] − PTS[0]) × 分子 / 分母`。索引 `frame_count` 对应视频轨结束时间。
+- 计分和发球/收球事件的 `timing` 记录 `evidence_start_frame_index`、`anchor_frame_index`、`evidence_end_frame_index` 和 `anchor_source`。起止帧均为有效帧，锚点可落在任一端。
+- 场景和排除区间使用左闭右开范围 `[start_frame_index, end_frame_index)`，结束边界可取 `frame_count`。排除范围内的帧不参与训练。
 
 计分标注每次修订都会原子写入 `annotations/score_annotations/`。每个 JSON 的 `video.source_path` 指向 `videos/` 下对应的受控源视频；`Score Annotation` 页签中的会话管理抽屉可直接加载视频并继续标注，也可修改组别/裁判、导出或删除会话。该目录属于独立的计分模型 pipeline，目前仅用于数据标注，不接入当前训练。
 

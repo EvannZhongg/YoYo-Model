@@ -9,15 +9,15 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from workbench.server import threaded_server_functions
-
+import av
 import gradio as gr
 
 from common.files import atomic_write_text
 from config import BASE_DIR
+from workbench.server import threaded_server_functions
 
 
-SCHEMA_VERSION = "yoyo_score_annotation_v2"
+SCHEMA_VERSION = "yoyo_score_annotation_v3"
 DIVISIONS = ("1A", "2A", "3A", "4A", "5A")
 MAJOR_PENALTIES = {
     "restart": {"display_name": "重启", "score_delta": -1},
@@ -30,6 +30,74 @@ SCENE_TYPES = ("irrelevant_scene", "player_entry_exit")
 SCORE_ANNOTATION_DIR = BASE_DIR / "annotations" / "score_annotations"
 SCORE_VIDEO_DIRS = (BASE_DIR / "videos",)
 _STORAGE_LOCK = threading.Lock()
+
+
+def source_timeline(path: Path) -> dict[str, Any]:
+    """Index decoded frames in presentation order, including the final boundary."""
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        stream.codec_context.thread_type = "AUTO"
+        base = stream.time_base
+        pts = []
+        for frame in container.decode(stream):
+            if frame.pts is None or (pts and frame.pts <= pts[-1]):
+                raise ValueError("源视频帧缺少严格递增的显示时间戳")
+            pts.append(frame.pts)
+            last_duration = frame.duration
+        if not pts:
+            raise ValueError("源视频没有可解码帧")
+        if last_duration:
+            end = pts[-1] + last_duration
+        elif stream.duration is not None:
+            end = pts[0] + stream.duration
+        else:
+            raise ValueError("无法确定源视频末帧时长")
+    timeline = {"time_base": [base.numerator, base.denominator], "frame_count": len(pts)}
+    pts.append(end)
+    step = pts[1] - pts[0]
+    if all(b - a == step for a, b in zip(pts, pts[1:])):
+        timeline.update(first_pts=pts[0], step_pts=step)
+    else:
+        timeline["pts"] = pts
+    _validate_timeline(timeline)
+    return timeline
+
+
+def _validate_timeline(timeline: dict[str, Any]) -> int:
+    if not isinstance(timeline, dict):
+        raise ValueError("video.timeline must be an object")
+    count = timeline.get("frame_count")
+    base = timeline.get("time_base")
+    if type(count) is not int or count <= 0:
+        raise ValueError("video.timeline.frame_count must be a positive integer")
+    if not isinstance(base, list) or len(base) != 2 or not all(type(n) is int and n > 0 for n in base):
+        raise ValueError("invalid video.timeline.time_base")
+    if "pts" in timeline:
+        pts = timeline["pts"]
+        if (
+            "step_pts" in timeline or "first_pts" in timeline
+            or not isinstance(pts, list) or len(pts) != count + 1
+            or not all(type(n) is int for n in pts)
+            or any(a >= b for a, b in zip(pts, pts[1:]))
+        ):
+            raise ValueError("invalid video.timeline.pts")
+    elif (
+        type(timeline.get("first_pts")) is not int
+        or type(timeline.get("step_pts")) is not int
+        or timeline["step_pts"] <= 0
+    ):
+        raise ValueError("invalid video.timeline first_pts or step_pts")
+    return count
+
+
+def _validate_timing(timing: dict[str, Any], count: int, location: str) -> None:
+    start = timing.get("evidence_start_frame_index")
+    anchor = timing.get("anchor_frame_index")
+    end = timing.get("evidence_end_frame_index")
+    if not all(type(n) is int for n in (start, anchor, end)) or not 0 <= start <= anchor <= end < count:
+        raise ValueError(f"{location} must satisfy 0 <= evidence_start <= anchor <= evidence_end < frame_count")
+    if timing.get("anchor_source") not in ANCHOR_SOURCES:
+        raise ValueError(f"{location}.anchor_source must be evidence_end_default or manual")
 
 
 def validate_score_annotation(document: dict[str, Any]) -> None:
@@ -47,8 +115,12 @@ def validate_score_annotation(document: dict[str, Any]) -> None:
     if not source_path:
         raise ValueError("video.source_path is required")
     _managed_score_video_path(source_path)
+    count = _validate_timeline(video.get("timeline") or {})
 
-    for index, event in enumerate(document.get("events") or []):
+    events = document.get("events")
+    if not isinstance(events, list):
+        raise ValueError("events must be a list")
+    for index, event in enumerate(events):
         label = event.get("label") or {}
         timing = event.get("timing") or {}
         family = label.get("family")
@@ -64,67 +136,36 @@ def validate_score_annotation(document: dict[str, Any]) -> None:
                 raise ValueError(f"events[{index}] has an invalid major penalty")
         if family not in {"positive", "negative", "major_penalty"}:
             raise ValueError(f"events[{index}] has an invalid label family")
-        start = timing.get("evidence_start_s")
-        anchor = timing.get("anchor_s")
-        end = timing.get("evidence_end_s")
-        if not all(isinstance(value, (int, float)) for value in (start, anchor, end)):
-            raise ValueError(f"events[{index}] timing values must be numeric")
-        if start < 0 or not start <= anchor <= end:
-            raise ValueError(f"events[{index}] must satisfy evidence_start <= anchor <= evidence_end")
-        anchor_source = timing.get("anchor_source")
-        if anchor_source not in ANCHOR_SOURCES:
-            raise ValueError(f"events[{index}].timing.anchor_source must be evidence_end_default or manual")
+        _validate_timing(timing, count, f"events[{index}].timing")
 
-    excluded_intervals = document.get("excluded_intervals", [])
-    if not isinstance(excluded_intervals, list):
-        raise ValueError("excluded_intervals must be a list")
-    for index, interval in enumerate(excluded_intervals):
-        if not isinstance(interval, dict):
-            raise ValueError(f"excluded_intervals[{index}] must be an object")
-        start = interval.get("start_s")
-        end = interval.get("end_s")
-        if not all(isinstance(value, (int, float)) for value in (start, end)):
-            raise ValueError(f"excluded_intervals[{index}] timing values must be numeric")
-        if start < 0 or start >= end:
-            raise ValueError(f"excluded_intervals[{index}] must satisfy 0 <= start_s < end_s")
-        if interval.get("reason") not in EXCLUSION_REASONS:
-            raise ValueError(f"excluded_intervals[{index}].reason is invalid")
-        if interval.get("training_eligible") is not False:
-            raise ValueError(f"excluded_intervals[{index}].training_eligible must be false")
+    for key, field, choices in (
+        ("excluded_intervals", "reason", EXCLUSION_REASONS),
+        ("scene_intervals", "scene_type", SCENE_TYPES),
+    ):
+        intervals = document.get(key)
+        if not isinstance(intervals, list):
+            raise ValueError(f"{key} must be a list")
+        for index, interval in enumerate(intervals):
+            location = f"{key}[{index}]"
+            if not isinstance(interval, dict):
+                raise ValueError(f"{location} must be an object")
+            start = interval.get("start_frame_index")
+            end = interval.get("end_frame_index")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end <= count:
+                raise ValueError(f"{location} must satisfy 0 <= start_frame_index < end_frame_index <= frame_count")
+            if interval.get(field) not in choices:
+                raise ValueError(f"{location}.{field} is invalid")
+            if key == "excluded_intervals" and interval.get("training_eligible") is not False:
+                raise ValueError(f"{location}.training_eligible must be false")
 
-    scene_intervals = document.get("scene_intervals")
-    if not isinstance(scene_intervals, list):
-        raise ValueError("scene_intervals must be a list")
-    for index, interval in enumerate(scene_intervals):
-        if not isinstance(interval, dict):
-            raise ValueError(f"scene_intervals[{index}] must be an object")
-        start = interval.get("start_s")
-        end = interval.get("end_s")
-        if not all(isinstance(value, (int, float)) for value in (start, end)):
-            raise ValueError(f"scene_intervals[{index}] timing values must be numeric")
-        if start < 0 or start >= end:
-            raise ValueError(f"scene_intervals[{index}] must satisfy 0 <= start_s < end_s")
-        if interval.get("scene_type") not in SCENE_TYPES:
-            raise ValueError(f"scene_intervals[{index}].scene_type is invalid")
-
-    serve_receive_events = document.get("serve_receive_events", [])
+    serve_receive_events = document.get("serve_receive_events")
     if not isinstance(serve_receive_events, list):
         raise ValueError("serve_receive_events must be a list")
     for index, event in enumerate(serve_receive_events):
         marker = event.get("marker") or {}
-        timing = event.get("timing") or {}
         if marker.get("track") != "serve_receive" or marker.get("type") not in {"begin", "end"}:
             raise ValueError(f"serve_receive_events[{index}].marker is invalid")
-        keyframe = timing.get("anchor_s")
-        start = timing.get("evidence_start_s")
-        end = timing.get("evidence_end_s")
-        if not all(isinstance(value, (int, float)) for value in (keyframe, start, end)):
-            raise ValueError(f"serve_receive_events[{index}] timing values must be numeric")
-        if start < 0 or not start <= keyframe <= end:
-            raise ValueError(f"serve_receive_events[{index}] has invalid timing")
-        for field in ("anchor_frame_index", "evidence_start_frame_index", "evidence_end_frame_index"):
-            if not isinstance(timing.get(field), int):
-                raise ValueError(f"serve_receive_events[{index}].timing.{field} must be an integer")
+        _validate_timing(event.get("timing") or {}, count, f"serve_receive_events[{index}].timing")
 
 
 def _storage_identity(browser_identity: str) -> str:
@@ -194,26 +235,32 @@ def _managed_score_video_path(source_path: str) -> Path:
     return path
 
 
-def resolve_score_video_source(video_metadata: dict[str, Any]) -> str:
+def resolve_score_video_source(video_metadata: dict[str, Any]) -> dict[str, Any]:
     """Resolve an imported browser File to the source_path stored in a new session."""
     file_name = str(video_metadata.get("file_name") or "").strip()
     expected_size = video_metadata.get("file_size_bytes")
     expected_modified_ms = video_metadata.get("last_modified_ms")
-    if not file_name or not isinstance(expected_size, int) or not isinstance(expected_modified_ms, int):
+    if (
+        not file_name or Path(file_name).name != file_name
+        or not isinstance(expected_size, int) or not isinstance(expected_modified_ms, int)
+    ):
         raise ValueError("video file metadata is incomplete")
     matches: list[Path] = []
     for root in SCORE_VIDEO_DIRS:
         if not root.is_dir():
             continue
-        for candidate in root.rglob(file_name):
-            if not candidate.is_file():
+        for candidate in root.rglob("*"):
+            if candidate.name != file_name or not candidate.is_file() or not candidate.resolve().is_relative_to(root.resolve()):
                 continue
             stat = candidate.stat()
             if stat.st_size == expected_size and int(stat.st_mtime * 1000) == expected_modified_ms:
                 matches.append(candidate.resolve())
     if len(matches) != 1:
         raise ValueError("视频必须唯一匹配 workbench 的 videos 目录")
-    return matches[0].relative_to(BASE_DIR.resolve()).as_posix()
+    return {
+        "source_path": matches[0].relative_to(BASE_DIR.resolve()).as_posix(),
+        "timeline": source_timeline(matches[0]),
+    }
 
 
 def load_score_annotation_session(storage_key: str) -> dict[str, Any]:
@@ -225,6 +272,10 @@ def load_score_annotation_session(storage_key: str) -> dict[str, Any]:
     video_path = _managed_score_video_path(document["video"]["source_path"])
     if not video_path.is_file():
         raise ValueError("计分会话对应的视频文件不存在")
+    video = document["video"]
+    stat = video_path.stat()
+    if stat.st_size != video.get("file_size_bytes") or int(stat.st_mtime * 1000) != video.get("last_modified_ms"):
+        raise ValueError("源视频已变更，请重新导入视频以建立时间轴")
     result = {
         "storage_key": path.name,
         "path": str(path),
@@ -286,8 +337,8 @@ SCORE_ANNOTATION_HTML = r"""
     <label>裁判
       <input id="ysa-judge" type="text" value="judge1" maxlength="80" autocomplete="off">
     </label>
-    <label>帧率
-      <input id="ysa-fps" type="number" value="30" min="1" max="240" step="0.001">
+    <label>源帧率
+      <input id="ysa-fps" type="text" readonly value="—">
     </label>
     <div class="ysa__identity" id="ysa-video-identity">尚未选择视频</div>
   </section>
@@ -297,7 +348,7 @@ SCORE_ANNOTATION_HTML = r"""
       <div class="ysa__viewport" id="ysa-viewport">
         <div class="ysa__empty" id="ysa-empty">
           <strong>导入需要标注的本地视频</strong>
-          <span>视频仅在当前浏览器中读取</span>
+          <span>请选择 videos 目录中的源视频</span>
         </div>
         <video id="ysa-video" preload="metadata" controls playsinline></video>
       </div>
@@ -340,14 +391,14 @@ SCORE_ANNOTATION_HTML = r"""
           <button type="button" id="ysa-use-anchor">锚点取当前帧</button>
         </div>
         <label>Anchor
-          <div class="ysa__time-input"><input id="ysa-anchor" type="number" min="0" step="0.001" value="0"><button type="button" data-set-time="anchor">取当前</button></div>
+          <div class="ysa__time-input"><input id="ysa-anchor" type="number" min="0" step="any" value="0"><button type="button" data-set-time="anchor">取当前</button></div>
         </label>
         <div class="ysa__time-grid">
           <label>Evidence 起点
-            <div class="ysa__time-input"><input id="ysa-start" type="number" min="0" step="0.001" value="0"><button type="button" data-set-time="start">取当前</button></div>
+            <div class="ysa__time-input"><input id="ysa-start" type="number" min="0" step="any" value="0"><button type="button" data-set-time="start">取当前</button></div>
           </label>
           <label>Evidence 终点
-            <div class="ysa__time-input"><input id="ysa-end" type="number" min="0" step="0.001" value="0"><button type="button" data-set-time="end">取当前</button></div>
+            <div class="ysa__time-input"><input id="ysa-end" type="number" min="0" step="any" value="0"><button type="button" data-set-time="end">取当前</button></div>
           </label>
         </div>
         <label>动作名称 <span class="ysa__optional">可选</span>
@@ -656,22 +707,46 @@ let saveQueue = Promise.resolve();
 const nowIso = () => new Date().toISOString();
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const numeric = (node) => Number.parseFloat(node.value || "0");
-const fps = () => clamp(numeric(fpsInput) || 30, 1, 240);
-const roundTime = (value) => Math.round(value * 1000) / 1000;
-const snapToFrame = (value) => roundTime(Math.round(value * fps()) / fps());
-const frameAt = (value) => Math.max(0, Math.round(value * fps()));
-const mediaDuration = () => {
-  if (Number.isFinite(video.duration) && video.duration > 0) return video.duration;
-  const storedDuration = Number(currentDocument?.video?.duration_s);
-  return Number.isFinite(storedDuration) && storedDuration > 0 ? storedDuration : 0;
-};
+const timeline = () => currentDocument.video.timeline;
+const lastFrame = () => timeline().frame_count - 1;
+function timeAt(index, basis = timeline()) {
+  const ticks = basis.pts ? basis.pts[index] - basis.pts[0] : index * basis.step_pts;
+  return ticks * basis.time_base[0] / basis.time_base[1];
+}
+const mediaDuration = () => currentDocument ? timeAt(timeline().frame_count) : 0;
+
+// Playback uses the frame containing the playhead. Edits snap to the closest PTS.
+function frameAt(seconds, nearest = true, limit = lastFrame()) {
+  let low = 0, high = limit;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (timeAt(mid) <= seconds) low = mid;
+    else high = mid - 1;
+  }
+  if (nearest && low < limit && seconds >= (timeAt(low) + timeAt(low + 1)) / 2) return low + 1;
+  return low;
+}
+let presentedFrame = null;
+const currentFrame = () => presentedFrame ?? frameAt(video.currentTime, false);
+const currentTime = () => currentDocument ? timeAt(currentFrame()) : 0;
+const currentBoundary = () => video.ended ? mediaDuration() : currentTime();
+const snapToFrame = seconds => timeAt(frameAt(seconds));
+const boundaryAt = seconds => frameAt(seconds, true, timeline().frame_count);
+function seekFrame(index) {
+  video.pause();
+  presentedFrame = null;
+  index = clamp(index, 0, lastFrame());
+  // Seek inside the displayed frame to avoid rounding onto the previous frame.
+  video.currentTime = (timeAt(index) + timeAt(index + 1)) / 2;
+}
 const uid = () => crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const formatTime = (seconds) => {
-  const safe = Math.max(0, Number(seconds) || 0);
+  const total = Math.round(Math.max(0, Number(seconds) || 0) * 1000);
+  const safe = total / 1000;
   const minutes = Math.floor(safe / 60);
   const secs = Math.floor(safe % 60);
-  const millis = Math.floor((safe % 1) * 1000);
+  const millis = total % 1000;
   return `${String(minutes).padStart(2,"0")}:${String(secs).padStart(2,"0")}.${String(millis).padStart(3,"0")}`;
 };
 const toast = (message) => {
@@ -686,35 +761,23 @@ const gradioFileUrl = (path) => {
   return `${root}${apiPrefix}/file=${encodeURIComponent(path)}`;
 };
 const eventName = (event) => event.label.display_name;
-const intervalsOverlap = (startA, endA, startB, endB) => startA === endA ? startA >= startB && startA <= endB : startA < endB && endA > startB;
-const overlappingExclusion = (start, end, ignoredId = null) => (currentDocument?.excluded_intervals || []).find(interval => interval.exclusion_id !== ignoredId && intervalsOverlap(start, end, interval.start_s, interval.end_s));
+const intervalsOverlap = (startA, endA, startB, endB) => startA === endA ? startA >= startB && startA < endB : startA < endB && endA > startB;
+const overlappingExclusion = (start, end, ignoredId = null) => (currentDocument?.excluded_intervals || []).find(interval => interval.exclusion_id !== ignoredId && intervalsOverlap(start, end, timeAt(interval.start_frame_index), timeAt(interval.end_frame_index)));
 
-function normalizeDocument(document) {
-  document.training_data_policy = {
-    ...(document.training_data_policy || {}),
-    excluded_intervals_field:"excluded_intervals",
-    rule:"frames_overlapping_excluded_intervals_are_ineligible"
-  };
-  document.serve_receive_events = Array.isArray(document.serve_receive_events) ? document.serve_receive_events : [];
-  return document;
-}
-
-function blankDocument(file, sourcePath) {
+function blankDocument(file, source) {
   const timestamp = nowIso();
   return {
-    schema_version:"yoyo_score_annotation_v2",
+    schema_version:"yoyo_score_annotation_v3",
     annotation_id:uid(),
     revision:0,
     video:{
       video_id:uid(), file_name:file.name, file_size_bytes:file.size,
       last_modified_ms:file.lastModified, browser_identity:videoIdentity(file),
-      source_path:sourcePath,
-      duration_s:null, width:null, height:null,
+      source_path:source.source_path, timeline:source.timeline, width:null, height:null,
       fingerprint:{algorithm:"sha256:first-last-1m+size", value:null}
     },
     competition:{division:division.value || "1A"},
     annotator:{judge:(judge.value || "judge1").trim() || "judge1"},
-    timing_basis:{unit:"seconds", fps_assumption:fps(), frame_index_rounding:"nearest"},
     training_data_policy:{excluded_intervals_field:"excluded_intervals", rule:"frames_overlapping_excluded_intervals_are_ineligible"},
     events:[], scene_intervals:[], excluded_intervals:[], serve_receive_events:[], created_at:timestamp, updated_at:timestamp
   };
@@ -737,7 +800,7 @@ function persist(message) {
   currentDocument.updated_at = nowIso();
   currentDocument.competition.division = division.value;
   currentDocument.annotator.judge = (judge.value || "judge1").trim() || "judge1";
-  currentDocument.timing_basis.fps_assumption = fps();
+  orderEvents();
   const snapshot = JSON.stringify(currentDocument);
   const annotationId = currentDocument.annotation_id;
   const revision = currentDocument.revision;
@@ -804,6 +867,7 @@ function closeActiveSession() {
   objectUrl = null;
   video.pause(); video.removeAttribute("src"); video.load(); video.classList.remove("is-ready");
   $("#ysa-empty").hidden = false;
+  fpsInput.value = "—";
   currentDocument = null; currentStorageKey = null; currentStoragePath = null;
   selectedEventId = null; pendingEventStart = null; pendingEventAnchor = null; pendingExclusionStart = null; selectedExclusionId = null; pendingSceneStart = null; selectedSceneId = null; selectedServeReceiveId = null; editorDirty = false;
   videoFile.value = "";
@@ -870,7 +934,7 @@ async function refreshSessionManager(expandedKey = null) {
     const events = annotation.events || [];
     const total = events.reduce((sum,event) => sum + Number(event.label?.score_delta || 0), 0);
     const updated = annotation.updated_at ? new Date(annotation.updated_at).toLocaleString() : "-";
-    const eventRows = events.length ? events.map(event => `<div class="ysa__managed-event"><span>${escapeHtml(event.label?.display_name || event.label?.family || "事件")}</span><span>${event.label?.score_delta > 0 ? "+" : ""}${Number(event.label?.score_delta || 0)}</span><time>${formatTime(event.timing?.evidence_start_s)}–${formatTime(event.timing?.evidence_end_s)}</time></div>`).join("") : '<div class="ysa__managed-events-empty">尚无计分事件</div>';
+    const eventRows = events.length ? events.map(event => `<div class="ysa__managed-event"><span>${escapeHtml(event.label?.display_name || event.label?.family || "事件")}</span><span>${event.label?.score_delta > 0 ? "+" : ""}${Number(event.label?.score_delta || 0)}</span><time>${formatTime(timeAt(event.timing.evidence_start_frame_index, annotation.video.timeline))}–${formatTime(timeAt(event.timing.evidence_end_frame_index, annotation.video.timeline))}</time></div>`).join("") : '<div class="ysa__managed-events-empty">尚无计分事件</div>';
     return `<details class="ysa__managed-session" data-storage-key="${escapeHtml(session.storage_key)}"${session.storage_key === expandedKey ? " open" : ""}><summary><strong>${escapeHtml(annotation.video?.file_name || session.storage_key)}</strong><span>${escapeHtml(annotation.competition?.division || "1A")} · ${escapeHtml(annotation.annotator?.judge || "judge1")} · ${events.length} 个事件 · ${escapeHtml(updated)}</span></summary><div class="ysa__managed-body"><div class="ysa__managed-stats"><div><span>事件</span><strong>${events.length}</strong></div><div><span>总分</span><strong>${total}</strong></div><div><span>修订</span><strong>${Number(annotation.revision || 0)}</strong></div></div><div class="ysa__managed-fields"><label>组别<select data-managed-division>${["1A","2A","3A","4A","5A"].map(value => `<option${value === annotation.competition?.division ? " selected" : ""}>${value}</option>`).join("")}</select></label><label>裁判<input data-managed-judge maxlength="80" value="${escapeHtml(annotation.annotator?.judge || "judge1")}"></label></div><div class="ysa__managed-events">${eventRows}</div><div class="ysa__managed-actions"><button type="button" class="ysa__button ysa__button--primary" data-managed-continue>继续标注</button><button type="button" class="ysa__button" data-managed-export>导出</button><button type="button" class="ysa__button ysa__managed-delete" data-managed-delete>删除</button></div></div></details>`;
   }).join("");
   element.querySelectorAll(".ysa__managed-session").forEach((details, index) => {
@@ -897,6 +961,7 @@ function setFamily(family) {
 
 function clearEditor(render = true) {
   selectedEventId = null;
+  selectedServeReceiveId = null;
   selectedExclusionId = null;
   selectedSceneId = null;
   pendingEventStart = null;
@@ -907,7 +972,7 @@ function clearEditor(render = true) {
   $("#ysa-save").hidden = false;
   $("#ysa-delete").hidden = true;
   $("#ysa-action").value = "";
-  const t = roundTime(video.currentTime || 0);
+  const t = currentTime();
   $("#ysa-anchor").value = t; $("#ysa-start").value = t; $("#ysa-end").value = t;
   $("#ysa-validation").textContent = "";
   updateExclusionControls();
@@ -916,6 +981,7 @@ function clearEditor(render = true) {
 }
 
 function populateEditor(event) {
+  selectedServeReceiveId = null;
   selectedExclusionId = null;
   selectedSceneId = null;
   pendingEventStart = null;
@@ -924,9 +990,9 @@ function populateEditor(event) {
   setFamily(event.label.family);
   $("#ysa-score").value = event.label.score_delta;
   if (event.label.penalty_type) $("#ysa-penalty").value = event.label.penalty_type;
-  $("#ysa-anchor").value = event.timing.anchor_s;
-  $("#ysa-start").value = event.timing.evidence_start_s;
-  $("#ysa-end").value = event.timing.evidence_end_s;
+  $("#ysa-anchor").value = timeAt(event.timing.anchor_frame_index);
+  $("#ysa-start").value = timeAt(event.timing.evidence_start_frame_index);
+  $("#ysa-end").value = timeAt(event.timing.evidence_end_frame_index);
   $("#ysa-action").value = event.action_name || "";
   $("#ysa-editor-title").textContent = "编辑计分事件";
   $("#ysa-save").hidden = true;
@@ -941,40 +1007,38 @@ function loadEvent(id, seekToAnchor = true) {
   if (!event) return;
   selectedEventId = id;
   populateEditor(event);
-  if (seekToAnchor) video.currentTime = event.timing.anchor_s;
+  if (seekToAnchor) seekFrame(event.timing.anchor_frame_index);
   renderEvents();
 }
 
+function eventTiming(start, anchor, end, source) {
+  return {
+    evidence_start_frame_index:frameAt(start), anchor_frame_index:frameAt(anchor),
+    evidence_end_frame_index:frameAt(end), anchor_source:source
+  };
+}
+
 function updateEventTiming(event, start, anchor, end) {
-  start = snapToFrame(start); anchor = snapToFrame(anchor); end = snapToFrame(end);
-  event.timing.evidence_start_s = roundTime(start);
-  event.timing.anchor_s = roundTime(anchor);
-  event.timing.evidence_end_s = roundTime(end);
-  event.timing.evidence_start_frame_index = frameAt(start);
-  event.timing.anchor_frame_index = frameAt(anchor);
-  event.timing.evidence_end_frame_index = frameAt(end);
-  event.timing.fps_assumption = fps();
+  Object.assign(event.timing, eventTiming(start, anchor, end, event.timing.anchor_source));
   event.updated_at = nowIso();
   if (event.event_id === selectedEventId) {
-    $("#ysa-start").value = event.timing.evidence_start_s;
-    $("#ysa-anchor").value = event.timing.anchor_s;
-    $("#ysa-end").value = event.timing.evidence_end_s;
+    $("#ysa-start").value = timeAt(event.timing.evidence_start_frame_index);
+    $("#ysa-anchor").value = timeAt(event.timing.anchor_frame_index);
+    $("#ysa-end").value = timeAt(event.timing.evidence_end_frame_index);
   }
 }
 
 function buildExclusion(start, end, existing = null) {
-  start = snapToFrame(start); end = snapToFrame(end);
   if (start > end) [start, end] = [end, start];
-  if (end - start < 1 / fps() - .0005) {
+  if (boundaryAt(start) === boundaryAt(end)) {
     toast("不可标记区间至少需要一帧");
     return null;
   }
   const timestamp = nowIso();
   return {
     exclusion_id:existing?.exclusion_id || uid(),
-    start_s:roundTime(start), end_s:roundTime(end),
-    start_frame_index:frameAt(start), end_frame_index:frameAt(end),
-    fps_assumption:fps(), reason:existing?.reason || $("#ysa-exclusion-reason").value,
+    start_frame_index:boundaryAt(start), end_frame_index:boundaryAt(end),
+    reason:existing?.reason || $("#ysa-exclusion-reason").value,
     reason_detail:existing?.reason_detail || null, training_eligible:false,
     created_at:existing?.created_at || timestamp, updated_at:timestamp
   };
@@ -997,7 +1061,7 @@ function selectExclusion(id, seek = true) {
   const interval = currentDocument?.excluded_intervals.find(item => item.exclusion_id === id);
   if (!interval) { selectedExclusionId = null; updateExclusionControls(); return; }
   $("#ysa-exclusion-reason").value = interval.reason;
-  if (seek) video.currentTime = interval.start_s;
+  if (seek) seekFrame(interval.start_frame_index);
   updateExclusionControls(); renderEvents();
 }
 
@@ -1013,18 +1077,16 @@ function addExclusion(start, end, message = "不可标记区间已添加") {
 }
 
 function buildSceneInterval(start, end, existing = null) {
-  start = snapToFrame(start); end = snapToFrame(end);
   if (start > end) [start, end] = [end, start];
-  if (end - start < 1 / fps() - .0005) {
+  if (boundaryAt(start) === boundaryAt(end)) {
     toast("场景区间至少需要一帧");
     return null;
   }
   const timestamp = nowIso();
   return {
     scene_interval_id:existing?.scene_interval_id || uid(),
-    start_s:roundTime(start), end_s:roundTime(end),
-    start_frame_index:frameAt(start), end_frame_index:frameAt(end),
-    fps_assumption:fps(), scene_type:existing?.scene_type || $("#ysa-scene-type").value,
+    start_frame_index:boundaryAt(start), end_frame_index:boundaryAt(end),
+    scene_type:existing?.scene_type || $("#ysa-scene-type").value,
     created_at:existing?.created_at || timestamp, updated_at:timestamp
   };
 }
@@ -1045,7 +1107,7 @@ function selectSceneInterval(id, seek = true) {
   const interval = currentDocument?.scene_intervals.find(item => item.scene_interval_id === id);
   if (!interval) { selectedSceneId = null; updateSceneControls(); return; }
   $("#ysa-scene-type").value = interval.scene_type;
-  if (seek) video.currentTime = interval.start_s;
+  if (seek) seekFrame(interval.start_frame_index);
   updateSceneControls(); renderEvents();
 }
 
@@ -1061,18 +1123,18 @@ function addSceneInterval(start, end, message = "场景区间已添加") {
 }
 
 function buildEvent() {
-  const start = roundTime(numeric($("#ysa-start")));
-  const anchor = roundTime(numeric($("#ysa-anchor")));
-  const end = roundTime(numeric($("#ysa-end")));
+  const start = numeric($("#ysa-start"));
+  const anchor = numeric($("#ysa-anchor"));
+  const end = numeric($("#ysa-end"));
   if (start < 0 || anchor < 0 || end < 0 || start > anchor || anchor > end) {
     $("#ysa-validation").textContent = "时间必须满足 Evidence 起点 ≤ Anchor ≤ Evidence 终点。";
     return null;
   }
-  if (mediaDuration() && end > mediaDuration() + .001) {
+  if (end > mediaDuration()) {
     $("#ysa-validation").textContent = "Evidence 终点不能超过视频时长。";
     return null;
   }
-  const exclusion = overlappingExclusion(start, end);
+  const exclusion = overlappingExclusion(snapToFrame(start), snapToFrame(end));
   if (exclusion) {
     $("#ysa-validation").textContent = `该 Evidence 区间与不可标记片段重叠（${exclusionReasons[exclusion.reason]}）。`;
     return null;
@@ -1088,12 +1150,13 @@ function buildEvent() {
     displayName = `重点扣分 · ${penalties[penaltyType].name}`;
   }
   const existing = currentDocument.events.find(item => item.event_id === selectedEventId);
-  const anchorSource = existing ? existing.timing.anchor_source : (pendingEventAnchor === null ? "evidence_end_default" : "manual");
+  const manualAnchor = existing ? existing.timing.anchor_source === "manual" : pendingEventAnchor !== null;
+  const anchorSource = manualAnchor || frameAt(anchor) !== frameAt(end) ? "manual" : "evidence_end_default";
   const timestamp = nowIso();
   return {
     event_id:existing?.event_id || uid(), sequence_index:0,
     label:{family:currentFamily, code:currentFamily === "major_penalty" ? `major_penalty_${penaltyType}` : `score_${currentFamily}`, display_name:displayName, score_delta:scoreDelta, penalty_type:penaltyType},
-    timing:{anchor_s:anchor, anchor_source:anchorSource, evidence_start_s:start, evidence_end_s:end, anchor_frame_index:frameAt(anchor), evidence_start_frame_index:frameAt(start), evidence_end_frame_index:frameAt(end), fps_assumption:fps(), boundary_uncertainty_allowed:true},
+    timing:eventTiming(start, anchor, end, anchorSource),
     action_name:$("#ysa-action").value.trim() || null,
     created_at:existing?.created_at || timestamp, updated_at:timestamp
   };
@@ -1114,9 +1177,9 @@ function syncSelectedFromEditor(message = "事件已自动更新", render = true
 
 function setAnchorFromCurrent() {
   if (!currentDocument) return;
-  const current = snapToFrame(video.currentTime || 0);
-  const start = roundTime(numeric($("#ysa-start")));
-  const end = roundTime(numeric($("#ysa-end")));
+  const current = currentTime();
+  const start = numeric($("#ysa-start"));
+  const end = numeric($("#ysa-end"));
   if (pendingEventStart !== null) {
     $("#ysa-anchor").value = current;
     $("#ysa-validation").textContent = "";
@@ -1136,15 +1199,20 @@ function setAnchorFromCurrent() {
   if (syncSelectedFromEditor("Anchor 已更新", false)) renderEvents();
 }
 
+function orderEvents() {
+  for (const events of [currentDocument.events, currentDocument.serve_receive_events]) {
+    events.sort((a,b) => a.timing.anchor_frame_index - b.timing.anchor_frame_index || a.created_at.localeCompare(b.created_at));
+    events.forEach((event,index) => event.sequence_index = index + 1);
+  }
+}
+
 function renderEvents() {
   const events = currentDocument?.events || [];
-  events.sort((a,b) => a.timing.anchor_s - b.timing.anchor_s || a.created_at.localeCompare(b.created_at));
-  events.forEach((event,index) => event.sequence_index = index + 1);
   $("#ysa-event-count").textContent = events.length;
   $("#ysa-total-score").textContent = events.reduce((sum,event) => sum + event.label.score_delta, 0);
   $("#ysa-event-list").innerHTML = events.length ? events.map(event => {
     const negative = event.label.score_delta < 0 ? " is-negative" : "";
-    return `<tr data-event-id="${escapeHtml(event.event_id)}" class="${event.event_id === selectedEventId ? "is-selected" : ""}"><td>${event.sequence_index}</td><td><span class="ysa__tag${negative}">${escapeHtml(eventName(event))}</span></td><td>${event.label.score_delta > 0 ? "+" : ""}${event.label.score_delta}</td><td>${formatTime(event.timing.anchor_s)} · f${event.timing.anchor_frame_index}</td><td>${formatTime(event.timing.evidence_start_s)} – ${formatTime(event.timing.evidence_end_s)}</td><td>${escapeHtml(event.action_name || "—")}</td><td>${new Date(event.updated_at).toLocaleTimeString()}</td></tr>`;
+    return `<tr data-event-id="${escapeHtml(event.event_id)}" class="${event.event_id === selectedEventId ? "is-selected" : ""}"><td>${event.sequence_index}</td><td><span class="ysa__tag${negative}">${escapeHtml(eventName(event))}</span></td><td>${event.label.score_delta > 0 ? "+" : ""}${event.label.score_delta}</td><td>${formatTime(timeAt(event.timing.anchor_frame_index))} · f${event.timing.anchor_frame_index}</td><td>${formatTime(timeAt(event.timing.evidence_start_frame_index))} – ${formatTime(timeAt(event.timing.evidence_end_frame_index))}</td><td>${escapeHtml(event.action_name || "—")}</td><td>${new Date(event.updated_at).toLocaleTimeString()}</td></tr>`;
   }).join("") : '<tr><td colspan="7" class="ysa__no-events">尚无计分事件</td></tr>';
   element.querySelectorAll("#ysa-event-list tr[data-event-id]").forEach(row => row.addEventListener("click", () => loadEvent(row.dataset.eventId)));
   renderTimeline();
@@ -1176,7 +1244,7 @@ function renderTimeline() {
     clip.className = `ysa__clip${event.event_id === selectedEventId ? " is-selected" : ""}`;
     clip.dataset.eventId = event.event_id;
     clip.dataset.family = event.label.family;
-    clip.title = `${event.label.display_name} ${event.label.score_delta} · ${formatTime(event.timing.evidence_start_s)}–${formatTime(event.timing.evidence_end_s)}`;
+    clip.title = `${event.label.display_name} ${event.label.score_delta} · ${formatTime(timeAt(event.timing.evidence_start_frame_index))}–${formatTime(timeAt(event.timing.evidence_end_frame_index))}`;
     clip.innerHTML = `<span>${event.label.score_delta > 0 ? "+" : ""}${event.label.score_delta}</span><i class="ysa__clip-handle" data-handle="start"></i><i class="ysa__clip-anchor" data-handle="anchor" title="拖动调整 Anchor"></i><i class="ysa__clip-handle" data-handle="end"></i>`;
     updateClipGeometry(clip, event, duration);
     clip.addEventListener("pointerdown", pointerEvent => beginClipDrag(pointerEvent, event, clip));
@@ -1189,7 +1257,7 @@ function renderTimeline() {
     clip.className = `ysa__clip${interval.exclusion_id === selectedExclusionId ? " is-selected" : ""}`;
     clip.dataset.exclusionId = interval.exclusion_id;
     clip.dataset.family = "excluded";
-    clip.title = `${exclusionReasons[interval.reason] || "不可标记"} · ${formatTime(interval.start_s)}–${formatTime(interval.end_s)} · 不用于训练`;
+    clip.title = `${exclusionReasons[interval.reason] || "不可标记"} · ${formatTime(timeAt(interval.start_frame_index))}–${formatTime(timeAt(interval.end_frame_index))} · 不用于训练`;
     clip.innerHTML = `<span>${escapeHtml(exclusionReasons[interval.reason] || "不可标记")}</span><i class="ysa__clip-handle" data-handle="start"></i><i class="ysa__clip-handle" data-handle="end"></i>`;
     updateExclusionGeometry(clip, interval, duration);
     clip.addEventListener("pointerdown", pointerEvent => beginExclusionDrag(pointerEvent, interval, clip));
@@ -1202,7 +1270,7 @@ function renderTimeline() {
     clip.className = `ysa__clip${interval.scene_interval_id === selectedSceneId ? " is-selected" : ""}`;
     clip.dataset.sceneIntervalId = interval.scene_interval_id;
     clip.dataset.family = "scene";
-    clip.title = `${sceneTypes[interval.scene_type] || "场景"} · ${formatTime(interval.start_s)}–${formatTime(interval.end_s)}`;
+    clip.title = `${sceneTypes[interval.scene_type] || "场景"} · ${formatTime(timeAt(interval.start_frame_index))}–${formatTime(timeAt(interval.end_frame_index))}`;
     clip.innerHTML = `<span>${escapeHtml(sceneTypes[interval.scene_type] || "场景")}</span><i class="ysa__clip-handle" data-handle="start"></i><i class="ysa__clip-handle" data-handle="end"></i>`;
     updateExclusionGeometry(clip, interval, duration);
     clip.addEventListener("pointerdown", pointerEvent => beginSceneDrag(pointerEvent, interval, clip));
@@ -1215,11 +1283,14 @@ function renderTimeline() {
     clip.className = `ysa__clip ysa__clip--serve-receive${event.event_id === selectedServeReceiveId ? " is-selected" : ""}`;
     clip.dataset.serveReceiveId = event.event_id;
     clip.dataset.family = "serve_receive";
-    clip.title = `${event.marker.type} · ${formatTime(event.timing.evidence_start_s)}–${formatTime(event.timing.evidence_end_s)}`;
+    clip.title = `${event.marker.type} · ${formatTime(timeAt(event.timing.evidence_start_frame_index))}–${formatTime(timeAt(event.timing.evidence_end_frame_index))}`;
     clip.innerHTML = `<span>${event.marker.type}</span>`;
-    updateExclusionGeometry(clip, {start_s:event.timing.evidence_start_s,end_s:event.timing.evidence_end_s}, duration);
+    updateExclusionGeometry(clip, {start_frame_index:event.timing.evidence_start_frame_index,end_frame_index:event.timing.evidence_end_frame_index + 1}, duration);
     clip.addEventListener("click", pointerEvent => {
       pointerEvent.stopPropagation();
+      if (selectedEventId && !syncSelectedFromEditor("事件已自动更新", false)) return;
+      clearEditor(false);
+      seekFrame(event.timing.anchor_frame_index);
       selectedServeReceiveId = event.event_id;
       selectedEventId = null; selectedExclusionId = null; selectedSceneId = null;
       updateExclusionControls(); renderTimeline();
@@ -1230,17 +1301,17 @@ function renderTimeline() {
 }
 
 function updateClipGeometry(clip, event, duration) {
-  const start = event.timing.evidence_start_s;
-  const end = event.timing.evidence_end_s;
+  const start = timeAt(event.timing.evidence_start_frame_index);
+  const end = timeAt(event.timing.evidence_end_frame_index);
   clip.style.left = `${100 * start / duration}%`;
   clip.style.width = `${Math.max(0, 100 * (end - start) / duration)}%`;
-  const anchorRatio = end > start ? 100 * (event.timing.anchor_s - start) / (end - start) : 50;
+  const anchorRatio = end > start ? 100 * (timeAt(event.timing.anchor_frame_index) - start) / (end - start) : 50;
   clip.querySelector(".ysa__clip-anchor").style.left = `${clamp(anchorRatio, 0, 100)}%`;
 }
 
 function updateExclusionGeometry(clip, interval, duration) {
-  clip.style.left = `${100 * interval.start_s / duration}%`;
-  clip.style.width = `${Math.max(0, 100 * (interval.end_s - interval.start_s) / duration)}%`;
+  clip.style.left = `${100 * timeAt(interval.start_frame_index) / duration}%`;
+  clip.style.width = `${Math.max(0, 100 * (timeAt(interval.end_frame_index) - timeAt(interval.start_frame_index)) / duration)}%`;
 }
 
 function beginExclusionDrag(pointerEvent, exclusion, clip) {
@@ -1261,14 +1332,14 @@ function beginExclusionDrag(pointerEvent, exclusion, clip) {
   const onMove = moveEvent => {
     const delta = (moveEvent.clientX - startX) / lane.getBoundingClientRect().width * duration;
     moved = moved || Math.abs(moveEvent.clientX - startX) >= 2;
-    let start = origin.start_s;
-    let end = origin.end_s;
+    let start = timeAt(origin.start_frame_index);
+    let end = timeAt(origin.end_frame_index);
     if (mode === "move") {
       const length = end - start;
       const shift = clamp(delta, -start, duration - end);
       start += shift; end = start + length;
-    } else if (mode === "start") start = clamp(start + delta, 0, end - 1 / fps());
-    else if (mode === "end") end = clamp(end + delta, start + 1 / fps(), duration);
+    } else if (mode === "start") start = clamp(start + delta, 0, timeAt(origin.end_frame_index - 1));
+    else if (mode === "end") end = clamp(end + delta, timeAt(origin.start_frame_index + 1), duration);
     const updated = buildExclusion(start, end, exclusion);
     if (!updated) return;
     Object.assign(exclusion, updated);
@@ -1300,14 +1371,14 @@ function beginSceneDrag(pointerEvent, sceneInterval, clip) {
   const onMove = moveEvent => {
     const delta = (moveEvent.clientX - startX) / lane.getBoundingClientRect().width * duration;
     moved = moved || Math.abs(moveEvent.clientX - startX) >= 2;
-    let start = origin.start_s;
-    let end = origin.end_s;
+    let start = timeAt(origin.start_frame_index);
+    let end = timeAt(origin.end_frame_index);
     if (mode === "move") {
       const length = end - start;
       const shift = clamp(delta, -start, duration - end);
       start += shift; end = start + length;
-    } else if (mode === "start") start = clamp(start + delta, 0, end - 1 / fps());
-    else if (mode === "end") end = clamp(end + delta, start + 1 / fps(), duration);
+    } else if (mode === "start") start = clamp(start + delta, 0, timeAt(origin.end_frame_index - 1));
+    else if (mode === "end") end = clamp(end + delta, timeAt(origin.start_frame_index + 1), duration);
     const updated = buildSceneInterval(start, end, sceneInterval);
     if (!updated) return;
     Object.assign(sceneInterval, updated);
@@ -1339,9 +1410,9 @@ function beginClipDrag(pointerEvent, scoreEvent, clip) {
   const onMove = moveEvent => {
     const delta = (moveEvent.clientX - startX) / lane.getBoundingClientRect().width * duration;
     moved = moved || Math.abs(moveEvent.clientX - startX) >= 2;
-    let start = origin.evidence_start_s;
-    let anchor = origin.anchor_s;
-    let end = origin.evidence_end_s;
+    let start = timeAt(origin.evidence_start_frame_index);
+    let anchor = timeAt(origin.anchor_frame_index);
+    let end = timeAt(origin.evidence_end_frame_index);
     if (mode === "move") {
       const length = end - start;
       const shift = clamp(delta, -start, duration - end);
@@ -1356,7 +1427,7 @@ function beginClipDrag(pointerEvent, scoreEvent, clip) {
     clip.removeEventListener("pointermove", onMove); clip.removeEventListener("pointerup", onUp); clip.removeEventListener("pointercancel", onUp);
     clip.querySelector(".ysa__clip-anchor")?.classList.remove("is-dragging");
     if (moved) {
-      if (overlappingExclusion(scoreEvent.timing.evidence_start_s, scoreEvent.timing.evidence_end_s)) {
+      if (overlappingExclusion(timeAt(scoreEvent.timing.evidence_start_frame_index), timeAt(scoreEvent.timing.evidence_end_frame_index))) {
         Object.assign(scoreEvent.timing, origin);
         populateEditor(scoreEvent);
         $("#ysa-validation").textContent = "计分事件不能移动到不可标记片段内。";
@@ -1364,7 +1435,9 @@ function beginClipDrag(pointerEvent, scoreEvent, clip) {
         renderEvents();
         return;
       }
-      if (mode === "anchor") scoreEvent.timing.anchor_source = "manual";
+      if (mode === "anchor" || scoreEvent.timing.anchor_frame_index !== scoreEvent.timing.evidence_end_frame_index) {
+        scoreEvent.timing.anchor_source = "manual";
+      }
       persist("轨道事件已更新"); renderEvents();
     }
     else loadEvent(scoreEvent.event_id, true);
@@ -1381,7 +1454,7 @@ function beginPlayheadDrag(pointerEvent) {
   const lane = playhead.parentElement;
   const rect = lane.getBoundingClientRect();
   const seek = clientX => {
-    video.currentTime = clamp((clientX - rect.left) / rect.width, 0, 1) * duration;
+    seekFrame(frameAt(clamp((clientX - rect.left) / rect.width, 0, 1) * duration));
   };
   playhead.classList.add("is-dragging");
   playhead.setPointerCapture(pointerEvent.pointerId);
@@ -1398,7 +1471,7 @@ function beginPlayheadDrag(pointerEvent) {
 function beginTrackDraft(pointerEvent) {
   const lane = pointerEvent.currentTarget;
   const duration = mediaDuration();
-  if (pointerEvent.target !== lane || !currentDocument || !duration) return;
+  if (pointerEvent.target !== lane || lane.dataset.track === "serve_receive" || !currentDocument || !duration) return;
   pointerEvent.preventDefault();
   const rect = lane.getBoundingClientRect();
   const at = clientX => clamp((clientX - rect.left) / rect.width, 0, 1) * duration;
@@ -1417,9 +1490,9 @@ function beginTrackDraft(pointerEvent) {
     const endTime = at(upEvent.clientX);
     if (selectedEventId && !syncSelectedFromEditor("事件已自动更新", false)) return;
     clearEditor(false);
-    if (Math.abs(upEvent.clientX - startX) < 4) { video.currentTime = endTime; renderEvents(); return; }
-    const start = snapToFrame(Math.min(startTime, endTime));
-    const end = snapToFrame(Math.max(startTime, endTime));
+    if (Math.abs(upEvent.clientX - startX) < 4) { seekFrame(frameAt(endTime)); renderEvents(); return; }
+    const start = Math.min(startTime, endTime);
+    const end = Math.max(startTime, endTime);
     if (lane.dataset.track === "excluded") {
       addExclusion(start, end, "已从轨道添加不可标记区间");
       return;
@@ -1440,24 +1513,27 @@ function beginTrackDraft(pointerEvent) {
 }
 
 function updateTimecode() {
-  const time = video.currentTime || 0;
-  $("#ysa-timecode").textContent = `${formatTime(time)} · f${frameAt(time)}`;
+  const time = currentTime();
+  $("#ysa-timecode").textContent = `${formatTime(time)} · f${currentDocument ? currentFrame() : 0}`;
   const duration = mediaDuration();
   const ratio = duration ? clamp(time / duration, 0, 1) : 0;
   element.querySelectorAll(".ysa__track-playhead").forEach(node => {
     node.style.left = `${ratio * 100}%`;
-    node.setAttribute("aria-valuenow", String(roundTime(time)));
-    node.setAttribute("aria-valuemax", String(roundTime(duration)));
+    node.setAttribute("aria-valuenow", String(time));
+    node.setAttribute("aria-valuemax", String(duration));
   });
 }
 
 function activateScoreSession(stored, videoSource, identityLabel) {
+  presentedFrame = null;
   currentStorageKey = stored?.storage_key || null;
   currentStoragePath = stored?.path || null;
-  currentDocument = normalizeDocument(stored.document);
+  currentDocument = stored.document;
   division.value = currentDocument.competition?.division || "1A";
   judge.value = currentDocument.annotator?.judge || "judge1";
-  fpsInput.value = currentDocument.timing_basis?.fps_assumption || 30;
+  const basis = timeline();
+  fpsInput.value = basis.pts ? "可变帧率" : String(Number((basis.time_base[1] / (basis.time_base[0] * basis.step_pts)).toFixed(6)));
+  fpsInput.title = `${basis.frame_count} 帧 · 时间基 ${basis.time_base.join("/")}`;
   video.src = videoSource;
   video.classList.add("is-ready"); $("#ysa-empty").hidden = true;
   fields.disabled = false; $("#ysa-prev").disabled = false; $("#ysa-next").disabled = false; $("#ysa-zoom").disabled = false; $("#ysa-timeline-zoom").disabled = false; $("#ysa-new").disabled = false; $("#ysa-export").disabled = false; $("#ysa-exclusion-toggle").disabled = false; $("#ysa-exclusion-reason").disabled = false; $("#ysa-scene-toggle").disabled = false; $("#ysa-scene-type").disabled = false; $("#ysa-serve-begin").disabled = false; $("#ysa-serve-end").disabled = false;
@@ -1497,35 +1573,25 @@ async function openVideo(file) {
     videoFile.value = "";
     return;
   }
-  let stored = null;
-  try { stored = await server.load_score_annotation(identity); }
-  catch (error) { toast(`读取本地标注失败：${error?.message || error}`); }
+  let stored;
+  try {
+    stored = await server.load_score_annotation(identity);
+    if (!stored) {
+      $("#ysa-session-state").textContent = "正在读取源视频逐帧时间戳…";
+      const source = await server.resolve_score_video_source({
+        file_name:file.name, file_size_bytes:file.size, last_modified_ms:file.lastModified,
+      });
+      stored = {document:blankDocument(file, source)};
+    }
+  } catch (error) {
+    videoFile.value = "";
+    $("#ysa-session-state").textContent = `无法载入源视频：${error?.message || error}`;
+    return;
+  }
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   objectUrl = URL.createObjectURL(file);
-  if (stored) {
-    activateScoreSession(stored, objectUrl, `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`);
-  } else {
-    let sourcePath;
-    try {
-      sourcePath = await server.resolve_score_video_source({
-        file_name:file.name,
-        file_size_bytes:file.size,
-        last_modified_ms:file.lastModified,
-      });
-    } catch (error) {
-      URL.revokeObjectURL(objectUrl); objectUrl = null; videoFile.value = "";
-      toast(`无法登记视频源：${error?.message || error}`);
-      return;
-    }
-    currentStorageKey = null; currentStoragePath = null; currentDocument = normalizeDocument(blankDocument(file, sourcePath));
-    division.value = currentDocument.competition.division; judge.value = currentDocument.annotator.judge;
-    video.src = objectUrl;
-    video.classList.add("is-ready"); $("#ysa-empty").hidden = true;
-    fields.disabled = false; $("#ysa-prev").disabled = false; $("#ysa-next").disabled = false; $("#ysa-zoom").disabled = false; $("#ysa-timeline-zoom").disabled = false; $("#ysa-new").disabled = false; $("#ysa-export").disabled = false; $("#ysa-exclusion-toggle").disabled = false; $("#ysa-exclusion-reason").disabled = false; $("#ysa-scene-toggle").disabled = false; $("#ysa-scene-type").disabled = false; $("#ysa-serve-begin").disabled = false; $("#ysa-serve-end").disabled = false;
-    $("#ysa-video-identity").textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
-    clearEditor();
-    $("#ysa-session-state").textContent = "新会话 · 将保存到 annotations/score_annotations";
-  }
+  activateScoreSession(stored, objectUrl, `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`);
+  if (!stored.path) $("#ysa-session-state").textContent = "新会话 · 将保存到 annotations/score_annotations";
   try {
     const digest = await fingerprint(file);
     if (currentDocument && currentDocument.video.browser_identity === identity && currentDocument.video.fingerprint.value !== digest) {
@@ -1536,22 +1602,23 @@ async function openVideo(file) {
 
 videoFile.addEventListener("change", () => openVideo(videoFile.files[0]));
 video.addEventListener("loadedmetadata", () => {
-  if (Number.isFinite(video.duration) && video.duration > 0) currentDocument.video.duration_s = roundTime(video.duration);
+  if (!currentDocument) return;
   currentDocument.video.width = video.videoWidth;
   currentDocument.video.height = video.videoHeight;
   persist(); renderTimeline(); updateTimecode(); clearEditor();
 });
-video.addEventListener("durationchange", () => {
-  if (!currentDocument || !Number.isFinite(video.duration) || video.duration <= 0) return;
-  const duration = roundTime(video.duration);
-  if (currentDocument.video.duration_s === duration) return;
-  currentDocument.video.duration_s = duration;
-  persist(); renderTimeline(); updateTimecode();
-});
-video.addEventListener("timeupdate", updateTimecode);
+video.addEventListener("seeking", () => { presentedFrame = null; });
+function onPresentedFrame(_, metadata) {
+  if (currentDocument && !video.seeking) {
+    presentedFrame = frameAt(metadata.mediaTime);
+    updateTimecode();
+  }
+  video.requestVideoFrameCallback(onPresentedFrame);
+}
+video.requestVideoFrameCallback(onPresentedFrame);
 video.addEventListener("seeked", updateTimecode);
-$("#ysa-prev").addEventListener("click", () => { video.pause(); video.currentTime = Math.max(0, video.currentTime - 1 / fps()); });
-$("#ysa-next").addEventListener("click", () => { video.pause(); video.currentTime = Math.min(mediaDuration() || Infinity, video.currentTime + 1 / fps()); });
+$("#ysa-prev").addEventListener("click", () => seekFrame(currentFrame() - 1));
+$("#ysa-next").addEventListener("click", () => seekFrame(currentFrame() + 1));
 $("#ysa-zoom").addEventListener("input", event => { const zoom = Number(event.target.value); video.style.width = `${zoom}%`; $("#ysa-zoom-value").textContent = `${zoom}%`; });
 $("#ysa-timeline-zoom").addEventListener("input", event => {
   timelineScale = Number(event.target.value);
@@ -1563,7 +1630,7 @@ element.querySelectorAll(".ysa__track-lane").forEach(lane => lane.addEventListen
 familyButtons.forEach(button => button.addEventListener("click", () => { setFamily(button.dataset.family); if (selectedEventId) editorDirty = true; }));
 element.querySelectorAll("[data-set-time]").forEach(button => button.addEventListener("click", () => {
   if (button.dataset.setTime === "anchor") { setAnchorFromCurrent(); return; }
-  $(`#ysa-${button.dataset.setTime}`).value = roundTime(video.currentTime || 0);
+  $(`#ysa-${button.dataset.setTime}`).value = currentTime();
   if (selectedEventId) editorDirty = true;
 }));
 $("#ysa-use-anchor").addEventListener("click", setAnchorFromCurrent);
@@ -1574,7 +1641,7 @@ $("#ysa-use-anchor").addEventListener("click", setAnchorFromCurrent);
         const selectedEvent = currentDocument?.events.find(event => event.event_id === selectedEventId);
         if (selectedEvent) selectedEvent.timing.anchor_source = "manual";
       } else if (pendingEventStart !== null) {
-        pendingEventAnchor = roundTime(numeric(node));
+        pendingEventAnchor = snapToFrame(numeric(node));
       }
     }
     if (selectedEventId) editorDirty = true;
@@ -1590,7 +1657,7 @@ $("#ysa-new").addEventListener("click", () => {
 });
 $("#ysa-save").addEventListener("click", () => {
   if (selectedEventId) return;
-  const current = snapToFrame(video.currentTime || 0);
+  const current = currentTime();
   if (pendingEventStart === null) {
     pendingEventStart = current;
     pendingEventAnchor = null;
@@ -1614,16 +1681,15 @@ $("#ysa-save").addEventListener("click", () => {
 function addServeReceiveMarker(kind) {
   if (!currentDocument) return;
   if (selectedEventId && !syncSelectedFromEditor("事件已自动更新", false)) return;
-  const keyframe = snapToFrame(video.currentTime || 0);
+  const keyframe = currentTime();
   const padding = 0.4;
-  const start = Math.max(0, roundTime(keyframe - padding));
-  const end = Math.min(mediaDuration() || keyframe + padding, roundTime(keyframe + padding));
-  currentDocument.serve_receive_events = currentDocument.serve_receive_events || [];
+  const start = Math.max(0, keyframe - padding);
+  const end = Math.min(mediaDuration(), keyframe + padding);
   const timestamp = nowIso();
   currentDocument.serve_receive_events.push({
     event_id:uid(), sequence_index:currentDocument.serve_receive_events.length + 1,
     marker:{track:"serve_receive", type:kind, display_name:kind},
-    timing:{anchor_s:roundTime(keyframe), anchor_source:"manual", evidence_start_s:start, evidence_end_s:end, anchor_frame_index:frameAt(keyframe), evidence_start_frame_index:frameAt(start), evidence_end_frame_index:frameAt(end), fps_assumption:fps(), boundary_uncertainty_allowed:true},
+    timing:eventTiming(start, keyframe, end, "manual"),
     action_name:null, created_at:timestamp, updated_at:timestamp
   });
   persist(`${kind} 标注已添加`); renderEvents();
@@ -1634,7 +1700,6 @@ $("#ysa-exclusion-toggle").addEventListener("click", () => {
   if (!currentDocument) return;
   if (selectedServeReceiveId !== null && pendingExclusionStart === null && pendingSceneStart === null) {
     currentDocument.serve_receive_events = (currentDocument.serve_receive_events || []).filter(event => event.event_id !== selectedServeReceiveId);
-    currentDocument.serve_receive_events.forEach((event, index) => event.sequence_index = index + 1);
     selectedServeReceiveId = null;
     updateExclusionControls(); persist("发球/收球区间已删除"); renderEvents();
     return;
@@ -1653,7 +1718,7 @@ $("#ysa-exclusion-toggle").addEventListener("click", () => {
   }
   if (selectedEventId && !syncSelectedFromEditor("事件已自动更新", false)) return;
   clearEditor(false);
-  const current = snapToFrame(video.currentTime || 0);
+  const current = currentBoundary();
   if (pendingExclusionStart === null) {
     pendingExclusionStart = current;
     updateExclusionControls(); updateSceneControls();
@@ -1666,7 +1731,7 @@ $("#ysa-scene-toggle").addEventListener("click", () => {
   if (!currentDocument) return;
   if (selectedEventId && !syncSelectedFromEditor("事件已自动更新", false)) return;
   clearEditor(false);
-  const current = snapToFrame(video.currentTime || 0);
+  const current = currentBoundary();
   if (pendingSceneStart === null) {
     pendingSceneStart = current;
     updateSceneControls(); updateExclusionControls();
@@ -1687,40 +1752,35 @@ element.addEventListener("click", clickEvent => {
   clearEditor(false);
   renderEvents();
 });
-[division,judge,fpsInput].forEach(node => node.addEventListener("change", () => {
-  if (currentDocument) {
-    currentDocument.events.forEach(event => {
-      event.timing.fps_assumption = fps();
-      event.timing.anchor_frame_index = frameAt(event.timing.anchor_s);
-      event.timing.evidence_start_frame_index = frameAt(event.timing.evidence_start_s);
-      event.timing.evidence_end_frame_index = frameAt(event.timing.evidence_end_s);
-    });
-    currentDocument.excluded_intervals.forEach(interval => {
-      interval.fps_assumption = fps();
-      interval.start_frame_index = frameAt(interval.start_s);
-      interval.end_frame_index = frameAt(interval.end_s);
-    });
-    currentDocument.scene_intervals.forEach(interval => {
-      interval.fps_assumption = fps();
-      interval.start_frame_index = frameAt(interval.start_s);
-      interval.end_frame_index = frameAt(interval.end_s);
-    });
-    persist("会话信息已更新"); renderEvents(); updateTimecode();
-  }
+[division,judge].forEach(node => node.addEventListener("change", () => {
+  if (currentDocument) persist();
 }));
 judge.addEventListener("blur", () => { if (!judge.value.trim()) judge.value = "judge1"; if (currentDocument) persist(); });
 metadataFile.addEventListener("change", async () => {
   const file = metadataFile.files[0]; if (!file) return;
   try {
     const incoming = JSON.parse(await file.text());
-    if (incoming.schema_version !== "yoyo_score_annotation_v2" || !Array.isArray(incoming.events) || !Array.isArray(incoming.scene_intervals)) throw new Error("schema");
+    if (incoming.schema_version !== "yoyo_score_annotation_v3" || !Array.isArray(incoming.events) || !Array.isArray(incoming.scene_intervals)) throw new Error("schema");
     if (!currentDocument) { toast("请先导入对应视频"); metadataFile.value = ""; return; }
     const sameVideo = incoming.video?.browser_identity === currentDocument.video.browser_identity || (incoming.video?.fingerprint?.value && incoming.video.fingerprint.value === currentDocument.video.fingerprint?.value);
-    if (!sameVideo && !window.confirm("元数据的视频身份与当前视频不同，仍要载入吗？")) return;
-    currentDocument = normalizeDocument(incoming);
-    currentDocument.video.browser_identity = videoIdentity(videoFile.files[0]);
-    division.value = currentDocument.competition?.division || "1A"; judge.value = currentDocument.annotator?.judge || "judge1"; fpsInput.value = currentDocument.timing_basis?.fps_assumption || 30;
-    persist("元数据已载入并保存"); clearEditor();
+    const basis = incoming.video?.timeline;
+    if (!sameVideo || !basis || Object.keys(timeline()).some(key =>
+      JSON.stringify(basis[key]) !== JSON.stringify(timeline()[key])
+    )) {
+      toast("元数据与源视频或帧时间轴不匹配");
+      metadataFile.value = "";
+      return;
+    }
+    await saveQueue;
+    incoming.video = currentDocument.video;
+    incoming.revision = currentDocument.revision + 1;
+    incoming.updated_at = nowIso();
+    const saved = await server.save_score_annotation(JSON.stringify(incoming));
+    currentDocument = saved.document;
+    division.value = currentDocument.competition.division;
+    judge.value = currentDocument.annotator.judge;
+    clearEditor();
+    toast("元数据已载入并保存");
   } catch { toast("无法读取该元数据文件"); }
   metadataFile.value = "";
 });
@@ -1774,13 +1834,21 @@ def score_annotation_schema() -> str:
             "score_ranges": {"positive": [0, 10], "negative": [-10, -1]},
             "major_penalties": MAJOR_PENALTIES,
             "anchor_sources": list(ANCHOR_SOURCES),
-            "timing": ["anchor_s", "anchor_source", "evidence_start_s", "evidence_end_s"],
+            "video.timeline": {
+                "common": ["time_base", "frame_count"],
+                "constant": ["first_pts", "step_pts"],
+                "variable": ["pts"],
+                "index_base": 0,
+                "interval_end": "exclusive",
+                "evidence_end": "inclusive",
+            },
+            "timing": ["anchor_frame_index", "anchor_source", "evidence_start_frame_index", "evidence_end_frame_index"],
             "scene_intervals": {
-                "fields": ["start_s", "end_s", "scene_type"],
+                "fields": ["start_frame_index", "end_frame_index", "scene_type"],
                 "scene_types": list(SCENE_TYPES),
             },
             "excluded_intervals": {
-                "fields": ["start_s", "end_s", "reason", "training_eligible"],
+                "fields": ["start_frame_index", "end_frame_index", "reason", "training_eligible"],
                 "reasons": list(EXCLUSION_REASONS),
                 "training_eligible": False,
             },
