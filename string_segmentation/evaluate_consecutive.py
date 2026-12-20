@@ -138,6 +138,7 @@ def evaluate_consecutive_checkpoint(
                 True, yoyo, previous_string, last_yoyo_frame, frame_index, grace_frames,
             ):
                 tensor, meta = prepare_letterboxed_input(image, input_width, input_height, device)
+                meta = meta.for_model(checkpoint["model_config"])
                 probability = predict_prepared_probability(model, tensor)
                 final_string = semantic_mask_observation(
                     probability,

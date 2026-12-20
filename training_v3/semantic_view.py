@@ -42,6 +42,7 @@ def write_semantic_view_manifest(dataset_dir: Path) -> dict[str, Any]:
         "output_dir": str(string_root),
         "data_yaml": str((string_root / "data.yaml").resolve()),
         "counts": counts,
+        "line_width_px": root_manifest["tasks"]["string_segmentation"].get("line_width_px", 8),
         "source_groups": root_manifest["split_policy"]["source_groups"],
         "source_policy": root_manifest["source_policy"],
         "label_semantics": root_manifest["label_semantics"]["string_segmentation"],

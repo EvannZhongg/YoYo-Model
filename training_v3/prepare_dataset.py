@@ -581,7 +581,7 @@ def build_training_dataset(
         },
         "tasks": {
             "detection": {"data": str(detection_yaml), "classes": ["yoyo"]},
-            "string_segmentation": {"data": str(string_yaml), "classes": ["string"]},
+            "string_segmentation": {"data": str(string_yaml), "classes": ["string"], "line_width_px": line_width_px},
         },
         "counts": {split: dict(sorted(value.items())) for split, value in counts.items()},
         "distributions": {

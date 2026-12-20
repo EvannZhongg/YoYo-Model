@@ -21,6 +21,7 @@ from string_segmentation.semantic_metrics import (
 )
 from config import TRACKING_CONFIG
 from string_segmentation.semantic_model import (
+    PIXEL_CENTER_TARGET,
     LetterboxMeta,
     _skeleton_cover_paths,
     ReviewedStringDataset,
@@ -37,7 +38,8 @@ from string_segmentation.semantic_model import (
     predict_prepared_probability,
     prepare_letterboxed_input,
     polyline_probability_support,
-    render_yolo_segmentation,
+    render_string_target,
+    restore_coordinates,
     save_checkpoint,
     semantic_mask_observation,
 )
@@ -129,7 +131,7 @@ class SemanticStringTests(unittest.TestCase):
     def test_polyline_probability_support_samples_source_space_geometry(self):
         probability = np.zeros((10, 10), dtype=np.float32)
         probability[3:8, :] = 0.8
-        meta = LetterboxMeta(10, 10, 10, 10, 10, 10, 0, 0, 1.0)
+        meta = LetterboxMeta(10, 10, 10, 10, 10, 10, 0, 0)
 
         support = polyline_probability_support(
             probability,
@@ -216,12 +218,12 @@ class SemanticStringTests(unittest.TestCase):
 
         self.assertFalse(lineage["promotion_eligible"])
 
-    def test_reviewed_negative_sampling_weights_only_empty_masks(self):
+    def test_reviewed_negative_sampling_uses_visibility(self):
         with tempfile.TemporaryDirectory() as directory:
-            positive = Path(directory) / "positive.txt"
-            negative = Path(directory) / "negative.txt"
-            positive.write_text("0 0.1 0.1 0.2 0.1 0.2 0.2\n", encoding="utf-8")
-            negative.write_text("", encoding="utf-8")
+            positive = Path(directory) / "positive.json"
+            negative = Path(directory) / "negative.json"
+            positive.write_text(json.dumps({"string_visibility": "partial"}), encoding="utf-8")
+            negative.write_text(json.dumps({"string_visibility": "not_visible"}), encoding="utf-8")
             dataset = SimpleNamespace(pairs=[(None, positive), (None, negative)])
 
             weights = _reviewed_sample_weights(dataset, 4.0)
@@ -240,7 +242,7 @@ class SemanticStringTests(unittest.TestCase):
         image = np.random.default_rng(7).integers(0, 256, size=(37, 53, 3), dtype=np.uint8)
         model = TinyUNet(base_channels=4).eval()
 
-        prepared_image, _, independent_meta = letterbox(image, 96, 64)
+        prepared_image, independent_meta = letterbox(image, 96, 64)
         independent_tensor = normalize_image_for_inference(prepared_image, "cpu")
         independent = predict_prepared_probability(model, independent_tensor)
         tensor, prepared_meta = prepare_letterboxed_input(image, 96, 64, "cpu")
@@ -253,24 +255,26 @@ class SemanticStringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "字符串"
             image_root = root / "images" / "train" / "中文组"
-            label_root = root / "labels" / "train" / "中文组"
+            label_root = root.parent / "canonical" / "labels" / "中文组"
             image_root.mkdir(parents=True)
             label_root.mkdir(parents=True)
+            (root / "manifest.json").write_text(json.dumps({"line_width_px": 2}), encoding="utf-8")
             image_path = image_root / "frame.jpg"
-            label_path = label_root / "frame.txt"
+            label_path = label_root / "frame.json"
             image = np.zeros((32, 48, 3), dtype=np.uint8)
             image[10:14, 8:40] = (0, 255, 0)
             encoded, buffer = cv2.imencode(".jpg", image)
             self.assertTrue(encoded)
             buffer.tofile(image_path)
             label_path.write_text(
-                "0 0.15 0.30 0.85 0.30 0.85 0.45 0.15 0.45\n",
+                json.dumps({"image_size": [48, 32], "string_visibility": "visible",
+                            "string_polylines_pixel": [[[8, 12], [39, 12]]]}),
                 encoding="utf-8",
             )
             dataset = ReviewedStringDataset(root, "train", 48, 32, 1, False)
             sample = dataset[0]
             self.assertEqual(tuple(sample["image"].shape), (3, 32, 48))
-            self.assertGreater(float(sample["mask"].sum()), 0.0)
+            self.assertEqual(int(sample["mask"][0, :, 20].sum()), 3)
 
             guarded = ReviewedStringDataset(
                 root,
@@ -345,6 +349,23 @@ class SemanticStringTests(unittest.TestCase):
         self.assertEqual(metrics["centerline"]["metric"], CENTERLINE_METRIC)
         self.assertEqual(metrics["centerline"]["f1"], 1.0)
         self.assertEqual(metrics["max_components"], TRACKING_CONFIG.string_max_components)
+
+    def test_strict_centerline_tolerances_and_matched_frame_distances(self):
+        mask = np.zeros((32, 48), dtype=np.uint8)
+        mask[10:13, 8:40] = 1
+        sample = {
+            "probability": mask.astype(np.float32), "target": mask,
+            "image_path": "offset.jpg", "meta": letterbox_metadata(48, 32, 48, 32),
+            "target_present": True, "target_polylines": [[[9, 14], [38, 14]]],
+        }
+        missed = {**sample, "probability": np.zeros_like(sample["probability"])}
+        center = metrics_at_threshold([sample, missed], 0.5)["centerline"]
+        self.assertEqual(center["matched_images"], 1)
+        self.assertEqual(center["tolerances"]["2"]["f1"], 0.0)
+        self.assertEqual(center["tolerances"]["4"]["recall"], 0.5)
+        self.assertEqual(center["f1"], center["tolerances"]["8"]["f1"])
+        self.assertGreaterEqual(center["chamfer_mean_px"], 3.0)
+        self.assertLess(center["hd95_mean_px"], 4.0)
 
     def test_geometry_retains_annotated_segments_and_counts_negative_predictions(self):
         mask = np.zeros((40, 48), dtype=np.uint8)
@@ -466,14 +487,60 @@ class SemanticStringTests(unittest.TestCase):
         self.assertTrue(all(not module.training for module in encoder_norms))
         self.assertTrue(model.classifier.training)
 
-    def test_yolo_polygon_renders_binary_mask(self):
-        with tempfile.TemporaryDirectory() as directory:
-            label = Path(directory) / "mask.txt"
-            label.write_text("0 0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75\n", encoding="utf-8")
-            mask = render_yolo_segmentation(label, 100, 80)
-            self.assertEqual(mask.dtype, np.uint8)
-            self.assertGreater(int(mask.sum()), 1500)
-            self.assertEqual(int(mask[40, 50]), 1)
+    def test_checkpoint_geometry_controls_projection_both_ways(self):
+        meta = letterbox_metadata(3840, 2160, 1088, 608)
+        old = meta.for_model({"architecture": "mobilenet_v3_fpn"})
+        current = meta.for_model({"target_geometry": PIXEL_CENTER_TARGET})
+        first = np.array([[meta.pad_x, meta.pad_y]], np.float32)
+        np.testing.assert_array_equal(old.to_source(first), [[0, 0]])
+        self.assertEqual(restore_coordinates(first, current), [[1.28, 1.28]])
+        for mapping in (old, current):
+            np.testing.assert_allclose(mapping.to_target(mapping.to_source(first)), first, atol=1e-5)
+
+    def test_pixel_center_round_trip_uses_actual_size_on_each_axis(self):
+        meta = letterbox_metadata(20, 13, 10, 10)
+        self.assertEqual((meta.resized_width, meta.resized_height, meta.pad_y), (10, 6, 2))
+        points = np.array([[0, 2], [9, 7], [4, 0], [4, 9]])
+        self.assertEqual(restore_coordinates(points, meta), [
+            [0.5, 0.58], [18.5, 11.42], [8.5, 0.0], [8.5, 12.0],
+        ])
+        for w, h in [(3840, 2160), (1920, 1080), (721, 1281)]:
+            meta = letterbox_metadata(w, h, 1088, 608)
+            source = np.array([[0, 0], [w - 1, h - 1], [35.7, 77.2]], np.float32)
+            np.testing.assert_allclose(meta.to_source(meta.to_target(source)), source, atol=0.0005)
+
+    def test_target_stroke_is_symmetric_and_never_spills_into_padding(self):
+        meta = letterbox_metadata(64, 32, 32, 32)
+        annotation = {"image_size": [64, 32], "string_visibility": "partial",
+                      "string_polylines_pixel": [[[4, 15.5], [59, 15.5]]]}
+        mask = render_string_target(annotation, meta)
+        np.testing.assert_array_equal(mask, mask[::-1])
+        self.assertEqual(np.flatnonzero(mask[:, 16]).tolist(), [14, 15, 16, 17])
+        annotation["string_polylines_pixel"] = [[[0, 0], [0, 0], [63, 0]]]
+        mask = render_string_target(annotation, meta)
+        self.assertFalse(mask[:8].any())
+        self.assertTrue(mask[8].all())
+        annotation["string_visibility"] = "not_visible"
+        self.assertFalse(render_string_target(annotation, meta).any())
+
+    def test_mask_only_annotation_uses_scaled_content_coordinates(self):
+        meta = letterbox_metadata(100, 80, 50, 50)
+        mask = render_string_target({
+            "image_size": [100, 80], "string_visibility": "visible",
+            "string_polylines_pixel": [],
+            "string_mask_polygons_pixel": [[[25, 20], [75, 20], [75, 60], [25, 60]]],
+        }, meta)
+        self.assertEqual(mask.dtype, np.uint8)
+        self.assertEqual(mask[25, 25], 1)
+        self.assertEqual(mask[10, 25], 0)
+
+    def test_restored_points_resample_the_same_probability_pixels(self):
+        meta = letterbox_metadata(20, 13, 10, 10)
+        probability = np.zeros((10, 10), np.float32)
+        probability[7] = 1
+        line = restore_coordinates(np.array([[0, 7], [9, 7]]), meta)
+        support = polyline_probability_support(probability, meta, line, 0.5, thickness=1)
+        self.assertEqual(support["mean"], 1.0)
 
     def test_perfect_prediction_has_perfect_metrics(self):
         target = np.zeros((32, 48), dtype=np.uint8)
@@ -524,7 +591,7 @@ class SemanticStringTests(unittest.TestCase):
     def test_semantic_mask_exports_reviewable_geometry(self):
         probability = np.zeros((64, 96), dtype=np.float32)
         probability[30:33, 20:76] = 0.9
-        meta = LetterboxMeta(192, 128, 96, 64, 96, 64, 0, 0, 0.5)
+        meta = LetterboxMeta(192, 128, 96, 64, 96, 64, 0, 0)
         result = semantic_mask_observation(probability, meta, threshold=0.8)
         self.assertIsNotNone(result)
         self.assertEqual(result["method"], "semantic_segmentation")
@@ -537,7 +604,7 @@ class SemanticStringTests(unittest.TestCase):
         probability[15:18, 8:24] = 0.95  # seed-connected string
         probability[15:18, 24:40] = 0.45  # weak continuation
         probability[4:7, 44:58] = 0.45  # weak component without a seed
-        meta = LetterboxMeta(64, 32, 64, 32, 64, 32, 0, 0, 1.0)
+        meta = LetterboxMeta(64, 32, 64, 32, 64, 32, 0, 0)
         result = semantic_mask_observation(
             probability, meta, threshold=0.9, low_threshold=0.4,
             min_component_pixels=1,
@@ -551,14 +618,14 @@ class SemanticStringTests(unittest.TestCase):
 
     def test_semantic_mask_hysteresis_rejects_invalid_threshold_order(self):
         probability = np.zeros((8, 8), dtype=np.float32)
-        meta = LetterboxMeta(8, 8, 8, 8, 8, 8, 0, 0, 1.0)
+        meta = LetterboxMeta(8, 8, 8, 8, 8, 8, 0, 0)
         with self.assertRaises(ValueError):
             semantic_mask_observation(probability, meta, threshold=0.5, low_threshold=0.6)
 
     def test_semantic_mask_polyline_point_limit_is_configurable(self):
         probability = np.zeros((64, 256), dtype=np.float32)
         probability[30:33, 8:248] = 0.9
-        meta = LetterboxMeta(256, 64, 256, 64, 256, 64, 0, 0, 1.0)
+        meta = LetterboxMeta(256, 64, 256, 64, 256, 64, 0, 0)
         result = semantic_mask_observation(
             probability,
             meta,
@@ -574,7 +641,7 @@ class SemanticStringTests(unittest.TestCase):
         cv2.line(probability, (48, 70), (48, 38), 0.95, 3)
         cv2.line(probability, (48, 38), (20, 12), 0.95, 3)
         cv2.line(probability, (48, 38), (76, 12), 0.95, 3)
-        meta = LetterboxMeta(96, 80, 96, 80, 96, 80, 0, 0, 1.0)
+        meta = LetterboxMeta(96, 80, 96, 80, 96, 80, 0, 0)
 
         result = semantic_mask_observation(
             probability,
@@ -593,7 +660,7 @@ class SemanticStringTests(unittest.TestCase):
     def test_division_does_not_reject_component_inside_yoyo_body(self):
         probability = np.zeros((64, 96), dtype=np.float32)
         probability[43:53, 72:84] = 0.95
-        meta = LetterboxMeta(96, 64, 96, 64, 96, 64, 0, 0, 1.0)
+        meta = LetterboxMeta(96, 64, 96, 64, 96, 64, 0, 0)
         yoyo = {"center": [78, 48], "bbox": [70, 40, 86, 56]}
         result = semantic_mask_observation(
             probability,
@@ -608,7 +675,7 @@ class SemanticStringTests(unittest.TestCase):
     def test_division_keeps_string_extending_outside_yoyo_body(self):
         probability = np.zeros((64, 96), dtype=np.float32)
         probability[47:50, 20:81] = 0.95
-        meta = LetterboxMeta(96, 64, 96, 64, 96, 64, 0, 0, 1.0)
+        meta = LetterboxMeta(96, 64, 96, 64, 96, 64, 0, 0)
         yoyo = {"center": [78, 48], "bbox": [70, 40, 86, 56]}
         result = semantic_mask_observation(
             probability,
@@ -627,7 +694,7 @@ class SemanticStringTests(unittest.TestCase):
         probability[296:305, 100:181] = 0.95  # direct wrist support
         probability[296:305, 210:401] = 0.95  # one-hop continuation
         probability[100:109, 100:181] = 0.95  # unrelated background
-        meta = LetterboxMeta(1000, 600, 1000, 600, 1000, 600, 0, 0, 1.0)
+        meta = LetterboxMeta(1000, 600, 1000, 600, 1000, 600, 0, 0)
         yoyo = {"center": [900, 300], "bbox": [880, 280, 920, 320]}
 
         without_hands = semantic_mask_observation(
@@ -671,7 +738,7 @@ class SemanticStringTests(unittest.TestCase):
     def test_far_component_is_kept_as_ambiguous(self):
         probability = np.zeros((64, 96), dtype=np.float32)
         probability[5:8, 5:35] = 0.95
-        meta = LetterboxMeta(96, 64, 96, 64, 96, 64, 0, 0, 1.0)
+        meta = LetterboxMeta(96, 64, 96, 64, 96, 64, 0, 0)
         yoyo = {"center": [80, 52], "bbox": [76, 48, 84, 56]}
         result = semantic_mask_observation(
             probability,

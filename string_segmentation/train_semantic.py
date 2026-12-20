@@ -27,6 +27,7 @@ from string_segmentation.semantic_metrics import (
     validation_is_better,
 )
 from string_segmentation.semantic_model import (
+    PIXEL_CENTER_TARGET,
     ReviewedStringDataset,
     build_string_model,
     inference_parameters,
@@ -39,7 +40,8 @@ from string_segmentation.semantic_model import (
 
 def _reviewed_sample_weights(dataset: ReviewedStringDataset, negative_sample_weight: float) -> list[float]:
     return [
-        float(negative_sample_weight) if not label_path.read_text(encoding="utf-8").strip() else 1.0
+        float(negative_sample_weight)
+        if json.loads(label_path.read_text(encoding="utf-8"))["string_visibility"] == "not_visible" else 1.0
         for _, label_path in dataset.pairs
     ]
 
@@ -286,6 +288,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "input_width": int(args.input_width),
         "input_height": int(args.input_height),
         "min_mask_width_px": int(args.min_mask_width_px),
+        "target_geometry": PIXEL_CENTER_TARGET,
     }
     initialization: dict[str, Any] = {
         "mode": "imagenet_backbone" if args.pretrained_backbone else "random",

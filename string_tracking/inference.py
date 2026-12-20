@@ -43,6 +43,7 @@ class StringRecognizer:
         config = self.checkpoint["model_config"]
         width, height, _ = inference_parameters(config, TRACKING_CONFIG.string_inference_scale)
         tensor, meta = prepare_letterboxed_input(frame, width, height, self.device)
+        meta = meta.for_model(config)
         probability = predict_prepared_probability(self.model, tensor)
         threshold = max(float(self.checkpoint.get("threshold", 0.5)), float(confidence or 0.0))
         return semantic_mask_observation(

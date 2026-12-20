@@ -3,12 +3,12 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
+from string_segmentation.semantic_model import letterbox_metadata
 from video_tracking.string_tracker import (
     _color_line_observation,
     _curve_ridge_path,
@@ -151,7 +151,7 @@ class StringTrackerTemporalTests(unittest.TestCase):
         frame = np.zeros((180, 240, 3), dtype=np.uint8)
         cv2.line(frame, (120, 90), (220, 30), (0, 255, 0), 4)
         yoyo = {"center": [120.0, 90.0], "bbox": [108.0, 78.0, 132.0, 102.0]}
-        meta = SimpleNamespace(scale=1.0, pad_x=0, pad_y=0)
+        meta = letterbox_metadata(240, 180, 240, 180)
 
         self.assertIsNone(
             _color_line_observation(
@@ -167,6 +167,39 @@ class StringTrackerTemporalTests(unittest.TestCase):
                 semantic_meta=meta,
             )
         )
+
+    def test_color_proximity_uses_source_ball_size_with_both_coordinate_conventions(self):
+        frame = np.zeros((560, 560, 3), np.uint8)
+        yoyo = {"center": [280, 280], "bbox": [260, 260, 300, 300]}
+        meta = letterbox_metadata(560, 560, 280, 280)
+        probability = np.ones((280, 280), np.float32)
+        line = np.array([[[445, 280, 510, 280]]], dtype=np.int32)
+        with patch("video_tracking.string_tracker.cv2.HoughLinesP", return_value=line):
+            for mapping in (meta, meta.for_model({})):
+                observation = _color_line_observation(
+                    frame, yoyo, require_yoyo_proximity=False, mark_far_ambiguous=True,
+                    semantic_probability=probability, semantic_meta=mapping,
+                )
+                self.assertEqual(observation["distance_to_yoyo_px"], 165)
+                self.assertFalse(observation["spatially_ambiguous"])
+
+    def test_color_support_preserves_noninteger_roi_origin(self):
+        frame = np.zeros((363, 721, 3), np.uint8)
+        meta = letterbox_metadata(721, 363, 320, 192)
+        yoyo = {"center": [337, 171], "bbox": [331, 165, 343, 177]}
+        probability = np.zeros((192, 320), np.float32)
+        probability[86:91, 137:159] = 1
+        cache = {}
+        _color_line_observation(
+            frame, yoyo, require_yoyo_proximity=False,
+            semantic_probability=probability, semantic_meta=meta, search_cache=cache,
+        )
+        y, x = np.mgrid[45:297, 211:463]
+        projected = meta.to_target(np.stack((x, y), axis=-1))
+        px, py = np.floor(projected + 0.5).astype(int).transpose(2, 0, 1)
+        support = (probability[py, px] >= 0.1).astype(np.uint8)
+        expected = cv2.dilate(support, np.ones((31, 31), np.uint8))
+        np.testing.assert_array_equal(cache["support"], expected)
 
     def test_semantic_color_mask_crop_matches_full_roi_processing(self):
         rng = np.random.default_rng(42)
@@ -406,12 +439,7 @@ class StringTrackerTemporalTests(unittest.TestCase):
         self.assertEqual(bright_metrics["color_accepts"], 0)
 
     def test_scaled_semantic_inference_keeps_fixed_component_filter(self):
-        meta = SimpleNamespace(
-            original_width=1920, original_height=1080,
-            target_width=1440, target_height=816,
-            resized_width=1440, resized_height=810,
-            pad_x=0, pad_y=3, scale=0.75,
-        )
+        meta = letterbox_metadata(1920, 1080, 1440, 816)
         model = {
             "kind": "semantic",
             "model": object(),
@@ -463,7 +491,7 @@ class StringTrackerTemporalTests(unittest.TestCase):
             "confidence": 0.8,
             "method": "semantic_segmentation",
         }
-        meta = SimpleNamespace(scale=1.0, pad_x=0, pad_y=0)
+        meta = letterbox_metadata(240, 180, 240, 180)
 
         accepted = _augment_semantic_color_observation(
             frame,
@@ -515,7 +543,7 @@ class StringTrackerTemporalTests(unittest.TestCase):
             "confidence": 0.8,
             "method": "semantic_segmentation",
         }
-        meta = SimpleNamespace(scale=1.0, pad_x=0, pad_y=0)
+        meta = letterbox_metadata(240, 180, 240, 180)
 
         result = _augment_semantic_color_observation(
             frame,
@@ -543,7 +571,7 @@ class StringTrackerTemporalTests(unittest.TestCase):
             "method": "semantic_segmentation",
         }
         probability = np.full((180, 240), 0.5, dtype=np.float32)
-        meta = SimpleNamespace(scale=1.0, pad_x=0, pad_y=0)
+        meta = letterbox_metadata(240, 180, 240, 180)
 
         saturated_only = _augment_semantic_color_observation(
             frame, yoyo, observation, probability, meta, 0.4, 0.4, 0.5,

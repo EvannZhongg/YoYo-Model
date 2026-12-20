@@ -6,6 +6,21 @@
 
 在仓库根目录运行。训练器读取 `datasets/1Ayoyo_training/string_segmentation/manifest.json`，模型和训练默认值位于 [config.yaml](../config.yaml) 的 `semantic_string` 区块。
 
+### 标注和像素坐标
+
+训练器按当前 split 的图像相对路径读取 `canonical/labels`。它把人工折线映射到模型输入，
+在各线段的局部包围框内计算像素中心到线段的距离，保留端点和交叉处的并集。
+数据集构建参数 `--line-width-px` 记录在训练视图的 `line_width_px` 中。
+已有视图缺少该字段时按默认的 8 个原图像素计算。训练器沿用随原图对角线增大的线宽规则。
+只有多边形的正例按标注填充，`not_visible` 生成空掩码。填充边带始终为背景。
+
+原图整数坐标表示像素中心。以横轴为例，令 `sx = resized_width / original_width`，
+则 `u = (x + 0.5) * sx - 0.5 + pad_x`，反向为 `x = (u - pad_x + 0.5) / sx - 0.5`。
+纵轴独立使用取整后的实际高度。训练权重的 `model_config.target_geometry` 记录
+`canonical_pixel_centers_v1`。静态评估、连续回放和追踪按权重记录选择坐标约定。
+
+### 训练命令
+
 ```powershell
 .\.venv\Scripts\python.exe -m cli.training.train_string --dataset-dir datasets/1Ayoyo_training/string_segmentation
 ```
@@ -30,8 +45,10 @@
 | 指标 | 计算方式 |
 | --- | --- |
 | Centerline F1@8 | 将预测掩码解码为折线，在预测与标注上每隔 2 个原图像素采样，汇总 8 像素容差内的命中点。漏检影响召回率，已审核无绳帧的误检影响精确率。 |
+| Centerline F1@2 / @4 | 使用相同采样点和分母，在 2 / 4 个原图像素容差下衡量精细定位。 |
+| Chamfer / HD95 | 仅对标注与预测均有中心线的图像，计算双向最近点距离的均值和第 95 百分位数，再按图像求平均。 |
 | Presence | 比较标注可见性和解码后是否存在线段。只有掩码的正例也参与此项统计。 |
-| Pixel Dice | 衡量掩码重合度，辅助诊断线宽与缓冲规则的影响。 |
+| Pixel Dice | 在当前输入尺寸直接生成标注掩码，比较时需在同一栅格化规则下复评双方。 |
 
 连续集验证使用[追踪回放](../training_v3/README.md)，覆盖颜色补线、光流传播和短时缺失恢复。
 

@@ -353,7 +353,7 @@ def _predict_string_model(
     bright_line_augment: bool = False,
     bright_line_min_mean: float = 0.70,
     string_low_threshold: float | None = None,
-    prepared_letterbox: tuple[np.ndarray, np.ndarray | None, Any] | None = None,
+    prepared_letterbox: tuple[np.ndarray, Any] | None = None,
     max_components: int = TRACKING_CONFIG.string_max_components,
 ) -> dict[str, Any] | None:
     if model is None:
@@ -372,7 +372,7 @@ def _predict_string_model(
             model_device,
         )
     else:
-        image, _, meta = prepared_letterbox
+        image, meta = prepared_letterbox
         if (meta.target_width, meta.target_height) != (input_width, input_height):
             raise ValueError("Prepared semantic letterbox has an unexpected size")
         tensor = normalize_image_for_inference(image, model_device)
@@ -381,6 +381,7 @@ def _predict_string_model(
     if low_threshold is not None:
         low_threshold = min(float(low_threshold), threshold)
     max_components = max(1, int(max_components))
+    meta = meta.for_model(model_config)
     probability = predict_prepared_probability(primary_model, tensor)
     observation = semantic_mask_observation(
         probability,
@@ -421,7 +422,7 @@ def _prepare_semantic_letterbox(
     model: Any,
     frame: np.ndarray,
     semantic_inference_scale: float,
-) -> tuple[np.ndarray, np.ndarray | None, Any] | None:
+) -> tuple[np.ndarray, Any] | None:
     if model is None:
         return None
     input_width, input_height, _ = inference_parameters(
@@ -438,7 +439,7 @@ def _run_string_inference(
     wrists: list[dict[str, Any]] | None,
     options: dict[str, Any],
     *,
-    prepared_letterbox: tuple[np.ndarray, np.ndarray | None, Any] | None = None,
+    prepared_letterbox: tuple[np.ndarray, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Apply the production string model with one canonical option mapping."""
     return _predict_string_model(

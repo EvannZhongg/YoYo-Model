@@ -1,11 +1,11 @@
-"""Lightweight semantic model and reviewed YOLO-mask dataset for thin strings."""
+"""Lightweight semantic model and reviewed centerline dataset for thin strings."""
 
 from __future__ import annotations
 
 import heapq
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from torch import nn
 from torch.utils.data import Dataset
 
 
+PIXEL_CENTER_TARGET = "canonical_pixel_centers_v1"
 CHECKPOINT_FORMAT = "yoyo_string_semantic_unet_v1"
 TRANSFER_CHECKPOINT_FORMAT = "yoyo_string_semantic_transfer_v1"
 CHECKPOINT_FORMATS = {CHECKPOINT_FORMAT, TRANSFER_CHECKPOINT_FORMAT}
@@ -198,7 +199,39 @@ class LetterboxMeta:
     resized_height: int
     pad_x: int
     pad_y: int
-    scale: float
+    pixel_centers: bool = True
+
+    def for_model(self, config: dict[str, Any]) -> LetterboxMeta:
+        """Keep the coordinate convention paired with the checkpoint's supervision."""
+        centered = config.get("target_geometry") == PIXEL_CENTER_TARGET
+        return self if centered == self.pixel_centers else replace(self, pixel_centers=centered)
+
+    @property
+    def scale_x(self) -> float:
+        if not self.pixel_centers:
+            return min(self.target_width / self.original_width, self.target_height / self.original_height)
+        return self.resized_width / self.original_width
+
+    @property
+    def scale_y(self) -> float:
+        if not self.pixel_centers:
+            return self.scale_x
+        return self.resized_height / self.original_height
+
+    def to_target(self, points: np.ndarray) -> np.ndarray:
+        """Map source pixel centers to the padded input, using the rounded resize."""
+        xy = np.asarray(points, dtype=np.float32).copy()
+        offset = 0.5 if self.pixel_centers else 0.0
+        xy[..., 0] = (xy[..., 0] + offset) * self.scale_x - offset + self.pad_x
+        xy[..., 1] = (xy[..., 1] + offset) * self.scale_y - offset + self.pad_y
+        return xy
+
+    def to_source(self, points: np.ndarray) -> np.ndarray:
+        xy = np.asarray(points, dtype=np.float32).copy()
+        offset = 0.5 if self.pixel_centers else 0.0
+        xy[..., 0] = (xy[..., 0] - self.pad_x + offset) / self.scale_x - offset
+        xy[..., 1] = (xy[..., 1] - self.pad_y + offset) / self.scale_y - offset
+        return xy
 
 
 def letterbox_metadata(
@@ -223,7 +256,6 @@ def letterbox_metadata(
         resized_height=resized_height,
         pad_x=pad_x,
         pad_y=pad_y,
-        scale=scale,
     )
 
 
@@ -231,8 +263,7 @@ def letterbox(
     image: np.ndarray,
     target_width: int,
     target_height: int,
-    mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray | None, LetterboxMeta]:
+) -> tuple[np.ndarray, LetterboxMeta]:
     height, width = image.shape[:2]
     meta = letterbox_metadata(width, height, target_width, target_height)
     resized_width, resized_height = meta.resized_width, meta.resized_height
@@ -240,12 +271,7 @@ def letterbox(
     resized_image = cv2.resize(image, (resized_width, resized_height), interpolation=cv2.INTER_AREA)
     canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
     canvas[pad_y : pad_y + resized_height, pad_x : pad_x + resized_width] = resized_image
-    mask_canvas = None
-    if mask is not None:
-        resized_mask = cv2.resize(mask, (resized_width, resized_height), interpolation=cv2.INTER_NEAREST)
-        mask_canvas = np.zeros((target_height, target_width), dtype=np.uint8)
-        mask_canvas[pad_y : pad_y + resized_height, pad_x : pad_x + resized_width] = resized_mask
-    return canvas, mask_canvas, meta
+    return canvas, meta
 
 
 def normalize_image(image_bgr: np.ndarray) -> torch.Tensor:
@@ -275,37 +301,59 @@ def normalize_image_for_inference(
     return tensor.sub_(mean).div_(std)
 
 
-def render_yolo_segmentation(label_path: Path, width: int, height: int) -> np.ndarray:
-    mask = np.zeros((height, width), dtype=np.uint8)
-    if not label_path.exists():
-        raise FileNotFoundError(f"Semantic label not found: {label_path}")
-    for line in label_path.read_text(encoding="utf-8").splitlines():
-        values = line.strip().split()
-        if len(values) < 7:
-            continue
-        coordinates = [float(value) for value in values[1:]]
-        if len(coordinates) % 2:
-            continue
-        points = np.asarray(coordinates, dtype=np.float32).reshape(-1, 2)
-        points[:, 0] = np.clip(points[:, 0] * width, 0, width - 1)
-        points[:, 1] = np.clip(points[:, 1] * height, 0, height - 1)
-        if len(points) >= 3:
-            cv2.fillPoly(mask, [points.round().astype(np.int32)], 1)
+def render_string_target(
+    annotation: dict[str, Any], meta: LetterboxMeta, min_width: int = 1, line_width_px: int = 8,
+) -> np.ndarray:
+    """Rasterize reviewed geometry at input pixel centers, excluding letterbox padding."""
+    if tuple(annotation["image_size"]) != (meta.original_width, meta.original_height):
+        raise ValueError("String annotation and source image dimensions differ")
+    mask = np.zeros((meta.target_height, meta.target_width), dtype=np.uint8)
+    if annotation["string_visibility"] == "not_visible":
+        return mask
+    left, top = meta.pad_x, meta.pad_y
+    right, bottom = left + meta.resized_width, top + meta.resized_height
+    lines = annotation["string_polylines_pixel"]
+    if not lines:
+        # Reviewed mask-only examples have no centerline to buffer.
+        polygons = annotation.get("string_mask_polygons_pixel")
+        if not polygons:
+            raise ValueError("Visible string requires reviewed geometry")
+        content = mask[top:bottom, left:right]
+        for polygon in polygons:
+            points = meta.to_target(polygon) - (left, top)
+            cv2.fillPoly(content, [np.rint(points * 256).astype(np.int32)], 1, shift=8)
+        return mask
+
+    # Match the source stroke footprint (8 px thickness covers 9 pixel centers).
+    width = max(line_width_px, round(np.hypot(meta.original_width, meta.original_height) * 0.0015))
+    footprint = 2 * ((width + 1) // 2) + 1 if width > 1 else 1
+    radius = max(min_width, footprint * min(meta.scale_x, meta.scale_y)) / 2
+    for line in lines:
+        points = meta.to_target(line)
+        for start, end in zip(points, points[1:]):
+            # Evaluate the continuous segment only inside its expanded bounding box.
+            x0, y0 = np.ceil(np.minimum(start, end) - radius).astype(int)
+            x1, y1 = np.floor(np.maximum(start, end) + radius).astype(int) + 1
+            x0, y0 = max(left, x0), max(top, y0)
+            x1, y1 = min(right, x1), min(bottom, y1)
+            if x0 >= x1 or y0 >= y1:
+                continue
+            dx, dy = end - start
+            x = np.arange(x0, x1, dtype=np.float32) - start[0]
+            y = np.arange(y0, y1, dtype=np.float32)[:, None] - start[1]
+            length_sq = dx * dx + dy * dy
+            t = np.clip((x * dx + y * dy) / length_sq, 0, 1) if length_sq else 0
+            mask[y0:y1, x0:x1] |= (x - t * dx) ** 2 + (y - t * dy) ** 2 <= radius ** 2
     return mask
 
 
 def image_label_pairs(dataset_dir: Path, split: str) -> list[tuple[Path, Path]]:
     image_root = dataset_dir / "images" / split
-    label_root = dataset_dir / "labels" / split
-    if not image_root.exists() or not label_root.exists():
-        return []
-    pairs = []
-    for image_path in sorted(path for path in image_root.rglob("*") if path.is_file()):
-        relative = image_path.relative_to(image_root)
-        label_path = label_root / relative.with_suffix(".txt")
-        if label_path.exists():
-            pairs.append((image_path, label_path))
-    return pairs
+    label_root = dataset_dir.parent / "canonical" / "labels"
+    return [
+        (image, label_root / image.relative_to(image_root).with_suffix(".json"))
+        for image in sorted(image_root.rglob("*")) if image.is_file()
+    ]
 
 
 def labeled_string_sharpness(image: np.ndarray, mask: np.ndarray, radius_px: int = 4) -> float:
@@ -363,6 +411,7 @@ class ReviewedStringDataset(Dataset):
         self.augment = bool(augment)
         self.motion_blur_probability = max(0.0, min(1.0, float(motion_blur_probability)))
         self.motion_blur_min_sharpness = max(0.0, float(motion_blur_min_sharpness))
+        self.line_width_px = int(load_dataset_manifest(self.dataset_dir).get("line_width_px", 8))
         self.pairs = image_label_pairs(self.dataset_dir, split)
         if not self.pairs:
             raise RuntimeError(f"No reviewed semantic samples found for split={split}: {self.dataset_dir}")
@@ -376,12 +425,9 @@ class ReviewedStringDataset(Dataset):
         image = cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
         if image is None:
             raise RuntimeError(f"Could not read semantic training image: {image_path}")
-        mask = render_yolo_segmentation(label_path, image.shape[1], image.shape[0])
-        image, mask, _ = letterbox(image, self.input_width, self.input_height, mask)
-        assert mask is not None
-        if self.min_mask_width_px > 1 and np.any(mask):
-            kernel = np.ones((self.min_mask_width_px, self.min_mask_width_px), dtype=np.uint8)
-            mask = cv2.dilate(mask, kernel, iterations=1)
+        annotation = json.loads(label_path.read_text(encoding="utf-8"))
+        image, meta = letterbox(image, self.input_width, self.input_height)
+        mask = render_string_target(annotation, meta, self.min_mask_width_px, self.line_width_px)
         sharpness = 0.0
         motion_blur_eligible = False
         motion_blur_applied = False
@@ -514,7 +560,7 @@ def prepare_letterboxed_input(
     device: str | torch.device,
 ) -> tuple[torch.Tensor, LetterboxMeta]:
     """Letterbox and normalize one frame for one or more compatible models."""
-    image, _, meta = letterbox(frame_bgr, input_width, input_height)
+    image, meta = letterbox(frame_bgr, input_width, input_height)
     tensor = normalize_image_for_inference(image, device)
     return tensor, meta
 
@@ -556,11 +602,7 @@ def load_dataset_manifest(dataset_dir: str | Path) -> dict[str, Any]:
 
 def restore_coordinates(points: np.ndarray, meta: LetterboxMeta) -> list[list[float]]:
     """Map target-space points back to the original video frame."""
-    values = np.asarray(points, dtype=np.float32).reshape(-1, 2).copy()
-    if not len(values):
-        return []
-    values[:, 0] = (values[:, 0] - meta.pad_x) / max(meta.scale, 1e-6)
-    values[:, 1] = (values[:, 1] - meta.pad_y) / max(meta.scale, 1e-6)
+    values = meta.to_source(points.reshape(-1, 2))
     values[:, 0] = np.clip(values[:, 0], 0, meta.original_width - 1)
     values[:, 1] = np.clip(values[:, 1], 0, meta.original_height - 1)
     return [[round(x, 2), round(y, 2)] for x, y in values.tolist()]
@@ -574,11 +616,9 @@ def polyline_probability_support(
     thickness: int = 3,
 ) -> dict[str, float]:
     """Summarize semantic probability around a source-space polyline."""
-    values = np.asarray(points, dtype=np.float32).reshape(-1, 2).copy()
-    if len(values) < 2:
+    if len(points) < 2:
         return {}
-    values[:, 0] = values[:, 0] * float(meta.scale) + int(meta.pad_x)
-    values[:, 1] = values[:, 1] * float(meta.scale) + int(meta.pad_y)
+    values = meta.to_target(points)
     values[:, 0] = np.clip(values[:, 0], 0, probability.shape[1] - 1)
     values[:, 1] = np.clip(values[:, 1], 0, probability.shape[0] - 1)
     line_points = values.round().astype(np.int32)
@@ -776,34 +816,23 @@ def semantic_mask_observation(
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
     candidates = []
     yoyo_center = np.asarray((yoyo or {}).get("center", [0, 0]), dtype=np.float32)
-    yoyo_target_center = yoyo_center * float(meta.scale) + np.asarray([meta.pad_x, meta.pad_y], dtype=np.float32)
-    hand_target_points = [
-        np.asarray(
-            [
-                float(point[0]) * float(meta.scale) + float(meta.pad_x),
-                float(point[1]) * float(meta.scale) + float(meta.pad_y),
-            ],
-            dtype=np.float32,
-        )
-        for point in (hand_points or [])
-        if isinstance(point, (list, tuple)) and len(point) == 2
-    ]
+    yoyo_target_center = meta.to_target(yoyo_center)
     yoyo_anchor_limit = None
     yoyo_target_bbox: tuple[int, int, int, int] | None = None
     if yoyo is not None:
         bbox = yoyo.get("bbox") or []
         if len(bbox) == 4:
-            target_w = max(1.0, (float(bbox[2]) - float(bbox[0])) * float(meta.scale))
-            target_h = max(1.0, (float(bbox[3]) - float(bbox[1])) * float(meta.scale))
+            target_w = max(1.0, (float(bbox[2]) - float(bbox[0])) * meta.scale_x)
+            target_h = max(1.0, (float(bbox[3]) - float(bbox[1])) * meta.scale_y)
             # The mask may stop at the visible yoyo edge, so allow several
             # yoyo radii for string-to-body contact.  This remains much
             # tighter than accepting any background component in the frame.
             yoyo_anchor_limit = max(18.0, 3.0 * float(np.hypot(target_w, target_h) * 0.5))
             yoyo_target_bbox = (
-                max(0, int(np.floor(float(bbox[0]) * meta.scale + meta.pad_x))),
-                max(0, int(np.floor(float(bbox[1]) * meta.scale + meta.pad_y))),
-                min(meta.target_width, int(np.ceil(float(bbox[2]) * meta.scale + meta.pad_x))),
-                min(meta.target_height, int(np.ceil(float(bbox[3]) * meta.scale + meta.pad_y))),
+                max(0, int(np.floor(float(bbox[0]) * meta.scale_x + meta.pad_x))),
+                max(0, int(np.floor(float(bbox[1]) * meta.scale_y + meta.pad_y))),
+                min(meta.target_width, int(np.ceil(float(bbox[2]) * meta.scale_x + meta.pad_x))),
+                min(meta.target_height, int(np.ceil(float(bbox[3]) * meta.scale_y + meta.pad_y))),
             )
     for index in range(1, count):
         area = int(stats[index, cv2.CC_STAT_AREA])
@@ -875,6 +904,7 @@ def semantic_mask_observation(
                 "area": area,
                 "mean_probability": mean_probability,
                 "distance_to_yoyo_target_px": distance,
+                "center": component_center,
                 "yoyo_body_overlap_fraction": yoyo_body_overlap_fraction,
                 "polygon": polygon,
                 "paths": paths,
@@ -918,7 +948,14 @@ def semantic_mask_observation(
     if selection_mode == "yoyo_and_hand_anchors" and hand_supported_component_count == 0:
         selection_mode = "yoyo_anchor"
     primary = selected[0]
-    primary_distance_px = float(primary["distance_to_yoyo_target_px"] / max(float(meta.scale), 1e-6)) if yoyo else None
+    primary_distance_px = None
+    if yoyo:
+        if meta.scale_x == meta.scale_y:
+            primary_distance_px = primary["distance_to_yoyo_target_px"] / meta.scale_x
+        else:
+            points = np.vstack((primary["polygon"], primary["center"]))
+            offsets = (points - yoyo_target_center) / (meta.scale_x, meta.scale_y)
+            primary_distance_px = float(np.min(np.linalg.norm(offsets, axis=1)))
     spatially_ambiguous = bool(
         yoyo_anchor_limit is not None
         and yoyo is not None

@@ -114,6 +114,7 @@ class FreshTrainingDatasetTests(unittest.TestCase):
             self.assertTrue((output / "string_segmentation" / "data.yaml").is_file())
             semantic_manifest = json.loads((output / "string_segmentation" / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(semantic_manifest["dataset_id"], first["dataset_id"])
+            self.assertEqual(semantic_manifest["line_width_px"], 8)
             self.assertEqual(semantic_manifest["counts"]["train"]["total"], first["counts"]["train"]["samples"])
             self.assertEqual(len(list((output / "detection" / "labels").rglob("*.txt"))), 18)
             self.assertEqual(len(list((output / "string_segmentation" / "labels").rglob("*.txt"))), 18)

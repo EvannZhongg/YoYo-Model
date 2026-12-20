@@ -88,7 +88,10 @@ def metrics_at_threshold(
     image_tp = image_fp = image_fn = image_tn = 0
     negative_false_positive_pixels: list[int] = []
     centerline_target_samples = centerline_prediction_samples = 0
-    centerline_target_hits = centerline_prediction_hits = 0
+    target_hits = dict.fromkeys(("2", "4", "8"), 0)
+    prediction_hits = target_hits.copy()
+    chamfer = []
+    hd95 = []
     centerline_scored_images = 0
     kernel_size = max(1, tolerance_px * 2 + 1)
     kernel = np.ones((kernel_size, kernel_size), dtype=np.uint8)
@@ -137,12 +140,15 @@ def metrics_at_threshold(
         target_lines = sample["target_polylines"]
         if target_lines is not None:
             centerline_scored_images += 1
-            centerline = centerline_pair_metrics(target_lines, predicted_lines, tolerance_px=(8.0,), spacing_px=2.0)
-            centerline_tolerance = centerline["tolerances"]["8"]
+            centerline = centerline_pair_metrics(target_lines, predicted_lines, tolerance_px=(2.0, 4.0, 8.0), spacing_px=2.0)
             centerline_target_samples += centerline["target_samples"]
             centerline_prediction_samples += centerline["prediction_samples"]
-            centerline_target_hits += centerline_tolerance["target_hits"]
-            centerline_prediction_hits += centerline_tolerance["prediction_hits"]
+            for key, counts in centerline["tolerances"].items():
+                target_hits[key] += counts["target_hits"]
+                prediction_hits[key] += counts["prediction_hits"]
+            if centerline["chamfer_mean_px"] is not None:
+                chamfer.append(centerline["chamfer_mean_px"])
+                hd95.append(centerline["hd95_px"])
         image_rows.append(
             {
                 "image_path": sample["image_path"],
@@ -169,12 +175,15 @@ def metrics_at_threshold(
     image_precision = ratio(image_tp, image_tp + image_fp)
     image_recall = ratio(image_tp, image_tp + image_fn)
     image_f1 = ratio(2 * image_precision * image_recall, image_precision + image_recall)
-    centerline_precision = ratio(centerline_prediction_hits, centerline_prediction_samples)
-    centerline_recall = ratio(centerline_target_hits, centerline_target_samples)
-    centerline_f1 = ratio(
-        2 * centerline_precision * centerline_recall,
-        centerline_precision + centerline_recall,
-    )
+    tolerances = {}
+    for key in target_hits:
+        p = ratio(prediction_hits[key], centerline_prediction_samples)
+        r = ratio(target_hits[key], centerline_target_samples)
+        tolerances[key] = {
+            "precision": round(p, 6),
+            "recall": round(r, 6),
+            "f1": round(ratio(2 * p * r, p + r), 6),
+        }
     return {
         "threshold": round(float(threshold), 4),
         "pixel": {
@@ -207,9 +216,11 @@ def metrics_at_threshold(
             "sample_spacing_px": 2,
             "scored_images": centerline_scored_images,
             "excluded_mask_only_images": len(image_rows) - centerline_scored_images,
-            "precision": round(centerline_precision, 6),
-            "recall": round(centerline_recall, 6),
-            "f1": round(centerline_f1, 6),
+            **tolerances["8"],
+            "tolerances": tolerances,
+            "matched_images": len(chamfer),
+            "chamfer_mean_px": round(float(np.mean(chamfer)), 4) if chamfer else None,
+            "hd95_mean_px": round(float(np.mean(hd95)), 4) if hd95 else None,
             "target_samples": centerline_target_samples,
             "prediction_samples": centerline_prediction_samples,
         },

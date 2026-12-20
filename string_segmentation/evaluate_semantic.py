@@ -81,7 +81,7 @@ def _prediction_sheet(
         if image is None:
             continue
         target_height, target_width = sample["target"].shape
-        image, _, _ = letterbox(image, target_width, target_height)
+        image, _ = letterbox(image, target_width, target_height)
         target = (sample["target"] > 0).astype(np.uint8)
         prediction = remove_small_components(
             hysteresis_mask(sample["probability"], threshold, low_threshold), min_component_pixels
@@ -156,6 +156,8 @@ def evaluate(
         checkpoint.get("threshold", 0.5) if threshold_override is None else threshold_override
     )
     samples = collect_probabilities(model, loader, device)
+    for sample in samples:
+        sample["meta"] = sample["meta"].for_model(config)
     metrics = metrics_at_threshold(
         samples,
         threshold,

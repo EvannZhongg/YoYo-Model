@@ -294,24 +294,26 @@ def _color_line_observation(
         support = None
         if semantic_probability is not None and semantic_meta is not None:
             probability = np.asarray(semantic_probability, dtype=np.float32)
-            px1 = max(0, int(math.floor(rx1 * semantic_meta.scale + semantic_meta.pad_x)))
-            py1 = max(0, int(math.floor(ry1 * semantic_meta.scale + semantic_meta.pad_y)))
-            px2 = min(
-                probability.shape[1],
-                int(math.ceil(rx2 * semantic_meta.scale + semantic_meta.pad_x)),
-            )
-            py2 = min(
-                probability.shape[0],
-                int(math.ceil(ry2 * semantic_meta.scale + semantic_meta.pad_y)),
-            )
-            if px2 <= px1 or py2 <= py1:
-                return None
-            support = (probability[py1:py2, px1:px2] >= float(semantic_min_probability)).astype(
-                np.uint8
-            )
-            support = cv2.resize(
-                support, (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_NEAREST,
-            )
+            if semantic_meta.pixel_centers:
+                # Sample at the source ROI's pixel centers, keeping the subpixel origin.
+                tx, ty = semantic_meta.to_target([rx1, ry1])
+                transform = np.array([[semantic_meta.scale_x, 0, tx],
+                                      [0, semantic_meta.scale_y, ty]], dtype=np.float32)
+                support = cv2.warpAffine(
+                    (probability >= semantic_min_probability).astype(np.uint8),
+                    transform, (roi.shape[1], roi.shape[0]),
+                    flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+                )
+            else:
+                resize_scale = semantic_meta.scale_x
+                px1 = math.floor(rx1 * resize_scale + semantic_meta.pad_x)
+                py1 = math.floor(ry1 * resize_scale + semantic_meta.pad_y)
+                px2 = math.ceil(rx2 * resize_scale + semantic_meta.pad_x)
+                py2 = math.ceil(ry2 * resize_scale + semantic_meta.pad_y)
+                crop = probability[py1:py2, px1:px2] >= semantic_min_probability
+                support = cv2.resize(
+                    crop.astype(np.uint8), (roi.shape[1], roi.shape[0]), interpolation=cv2.INTER_NEAREST,
+                )
             # A 15 px source-space radius retains weak string edges while removing
             # unrelated saturated stage lines before the expensive Hough search.
             support = cv2.dilate(support, _COLOR_SEMANTIC_SUPPORT_KERNEL, iterations=1)
