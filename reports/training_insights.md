@@ -16,7 +16,7 @@
 
 **证据**：同一生产权重初始化、seed `20260907` 的 4 epoch 全量微调 A/B 中，ridge 相对配对基线 pooled centerline F1@8 仅 `+0.000896`，独立来源 F1 `-0.001451`，source-cluster bootstrap 95% 区间为 `[-0.00619, 0.00428]`；6 epoch 仅训练 ridge 模块时，pooled F1@8 为 `0.814955`，低于生产 `0.816521`，独立来源为 `0.875916` 对 `0.876800`，静态独立 test 为 `0.867818` 对生产 `0.877249`。冻结候选的端到端模型与后处理 FPS 低于生产，纯模型前向约增加 15%。
 
-**适用范围**：当前 `1Ayoyo_dataset` reviewed manifest、`1Ayoyo_consecutive` 927 帧/8 来源组、`1088x608` 输入、无颜色/亮线/时序增强的纯模型评估，以及当前 MobileNetV3-FPN 容量和训练日程。
+**适用范围**：该实验采用的已审核数据 manifest、`1Ayoyo_consecutive` 927 帧/8 来源组、`1088x608` 输入、无颜色/亮线/时序增强的纯模型评估，以及当前 MobileNetV3-FPN 容量和训练日程。
 
 **后续建议**：暂不继续投入该 ridge 融合；若未来连续来源标注显著扩充或输入分辨率改变，应以相同来源隔离和吞吐护栏重新验证。
 
@@ -36,7 +36,7 @@
 
 **证据**：同一语义 checkpoint、输入尺寸、组件上限和后处理协议下，当前静态 view（manifest 与 checkpoint 记录不同，使用显式跨 manifest 评估）test 基线 centerline F1@8 为 `0.765575`；H1 (`low=0.60`) 为 `0.773443`，H2/H3/H4/H5 分别为 `0.768612/0.769459/0.771055/0.767086`。连续集 10 组、927 帧的 pooled F1@8 基线为 `0.766256`，H1-H5 为 `0.761115/0.762203/0.759872/0.758454/0.756842`；Presence F1 均约 `0.992`，最长缺失段由基线 `4` 帧降至 H1-H3 的 `2` 帧、H4-H5 的 `3` 帧。
 
-**适用范围**：当前 MobileNetV3-FPN checkpoint、`1Ayoyo_dataset` reviewed test 与 `1Ayoyo_consecutive` 927 帧、`max_components=8`、颜色/亮脊增强及光流时序协议；低阈值仅作用于语义 mask 连通生长。
+**适用范围**：当前 MobileNetV3-FPN checkpoint、该实验采用的已审核测试集与 `1Ayoyo_consecutive` 927 帧、`max_components=8`、颜色/亮脊增强及光流时序协议；低阈值仅作用于语义 mask 连通生长。
 
 **后续建议**：默认仍使用单阈值；若未来引入视频训练或改变时序融合策略，应在连续集主协议下重新验证低阈值，优先关注 H1 的缺失段收益是否能在不牺牲 pooled F1 的情况下保留。
 
@@ -272,7 +272,7 @@
 
 **证据**：同一 `semantic_retrain_newmanifest_baseline_e12` checkpoint，在验证集对 `p99.9` 等输出统计做二档阈值搜索，固定低阈值对照约为 `0.8181`，最佳 `p99.9` 策略（阈值低/高 `0.10/0.92`，切分 `0.999422`）约为 `0.8200`。在 `1Ayoyo_consecutive` 十组、`1.125x`、颜色/亮脊/时序协议下，该策略 pooled F1@8 `0.821165`，高于生产 `0.818297`，但 Presence F1 `0.988399`（生产 `0.994530`）、最弱来源组 `0.637425`（生产 `0.638996`）、最长缺失段 `2`，Chamfer/HD95 均值约 `41.48/96.18 px`，未通过安全与几何护栏。
 
-**适用范围**：当前 `1Ayoyo_dataset` 验证集 151 张、`1Ayoyo_consecutive` 十组 927 帧、MobileNetV3-FPN 语义 checkpoint 和现有组件后处理；策略阈值在同一验证集上搜索，未用于默认配置。
+**适用范围**：该实验采用的 151 张验证图像、`1Ayoyo_consecutive` 十组 927 帧、MobileNetV3-FPN 语义 checkpoint 和现有组件后处理；策略阈值在同一验证集上搜索，未用于默认配置。
 
 **后续建议**：若未来获得更多连续弱域帧，可把概率分布作为诊断特征继续研究，但必须加入来源隔离校准并优先满足 Presence、最弱来源和 HD95 护栏；当前保持单阈值默认路径。
 
@@ -444,7 +444,7 @@
 
 **证据**：同一 `b0d246da...` manifest、`semantic_quality_warm_e4` checkpoint、`low=0.35/high=0.9204` 和 `quality_cutoff=-0.454262` 下，独立 test 的 Gate centerline F1@8 为 `0.888934`，Presence F1 `0.982578`，负图平均误检 `55.0 px`；同 checkpoint 不启用 Gate 为 `0.888868/0.982578/55.364 px`，提升仅 `+0.000066`。`1Ayoyo_consecutive` 十组、927 帧同协议回放中，Gate pooled centerline F1@8 `0.817463`，不启用 Gate `0.817514`，当前生产 `0.818297`；Presence F1 均 `0.991790`，最弱来源组 `0.657271`（Gate）对比 `0.656582`（不启用），最长缺失/恢复均 `4/4`。
 
-**适用范围**：当前 MobileNetV3-FPN、4 epoch warm-start quality head、`1Ayoyo_dataset` reviewed test 和 `1Ayoyo_consecutive` 10 组/927 帧；该实现是帧级 utility gate，不能外推为已验证的组件级局部分类器。
+**适用范围**：当前 MobileNetV3-FPN、4 epoch warm-start quality head、该实验采用的已审核测试集和 `1Ayoyo_consecutive` 10 组/927 帧；该实现是帧级 utility gate，不能外推为已验证的组件级局部分类器。
 
 **后续建议**：不将 `mobilenet_v3_fpn_quality` 或自动低阈值策略写入默认权重/配置。若要继续回答组件级问题，应构造 production 低置信连通区域的独立正负监督，并在来源隔离连续集上验证区域级 Gate 的收益与误检护栏。
 

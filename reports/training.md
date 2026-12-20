@@ -135,7 +135,7 @@ Recall 为 `0.897801`，预测切换数为 `6`；最弱来源“邬聪聪” Acc
 - 绳线光流等价检查：`tmp/string_resolution_20261114/flow_geometry_equivalence.json`
 - 绳线完整追踪吞吐：`tmp/string_resolution_20261114/full_tracking_fps.json`
 - 方向训练：`runs/experiments/yoyo_unified_579b879a66ce_orientation_roi_b7fb7417b09a_yolo11n-cls_current579-three-dropout1-e20-b32/run_manifest.json`
-- 方向三分类 ROI 视图：`datasets/1Ayoyo_dataset/orientation_roi_three_current/manifest.json`
+- 当前方向三分类视图为 `datasets/1Ayoyo_training/orientation_roi_three/manifest.json`。复核已发布权重时，以对应运行记录的 `dataset_manifest` 和 `dataset_manifest_sha256` 为准。
 - 方向 test：`runs/experiments/yoyo_unified_579b879a66ce_orientation_roi_b7fb7417b09a_yolo11n-cls_current579-three-dropout1-e20-b32/test_metrics.json`
 - 方向连续集评估：`runs/experiments/orientation_current579_three_dropout1_consecutive/metrics.json`
 - 方向评估入口：`cli/tracking/evaluate_orientation.py`
