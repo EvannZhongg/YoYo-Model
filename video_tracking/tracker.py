@@ -270,6 +270,9 @@ def _augment_semantic_color_observation(
     """Add a color line only when the semantic map independently supports it."""
     if observation is None or yoyo is None:
         return observation
+    observed_lines = observation.get("polylines") or [observation["points"]]
+    if len(observed_lines) >= max(1, int(max_components)):
+        return observation
     color = None
     support: dict[str, float] = {}
     tried_points: set[tuple[tuple[float, float], ...]] = set()
@@ -314,10 +317,7 @@ def _augment_semantic_color_observation(
     if color is None:
         return observation
     result = dict(observation)
-    polylines = list(result.get("polylines") or [result["points"]])
-    if len(polylines) >= max(1, int(max_components)):
-        return observation
-    polylines.append(color["points"])
+    polylines = [*observed_lines, color["points"]]
     component_count = int(result.get("component_count") or max(1, len(polylines) - 1)) + 1
     result.update(
         {

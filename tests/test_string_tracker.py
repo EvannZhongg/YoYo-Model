@@ -503,7 +503,8 @@ class StringTrackerTemporalTests(unittest.TestCase):
         self.assertEqual(rejected, observation)
         self.assertIsNone(without_semantic_observation)
 
-    def test_semantic_color_augmentation_respects_component_limit(self):
+    @patch("video_tracking.tracker._color_line_observation")
+    def test_semantic_color_augmentation_respects_component_limit(self, search):
         frame = np.zeros((180, 240, 3), dtype=np.uint8)
         cv2.line(frame, (120, 90), (200, 40), (0, 255, 0), 4)
         yoyo = {"center": [120.0, 90.0], "bbox": [108.0, 78.0, 132.0, 102.0]}
@@ -528,7 +529,8 @@ class StringTrackerTemporalTests(unittest.TestCase):
             max_components=8,
         )
 
-        self.assertEqual(result, observation)
+        search.assert_not_called()
+        self.assertIs(result, observation)
 
     def test_bright_ridge_fallback_recovers_low_saturation_string(self):
         frame = np.full((180, 240, 3), (130, 160, 190), dtype=np.uint8)

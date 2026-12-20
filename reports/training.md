@@ -54,6 +54,49 @@ pooled 统计由 `tmp/full_rescue_consecutive/summary.json` 生成；Jakub 来�
 
 ### 绳线分割与追踪
 
+#### 生产解码与追踪复评（2026-12-20）
+
+两版都使用 `semantic_resolution_960x544_s20261114` 权重，以 `d413360` 为对照。
+静态集使用 `datasets/1Ayoyo_training/string_segmentation/manifest.json`
+（SHA-256 `0e6b04467f6e6930d46fc0053915c5a5c317ceb0289e47babea65cdfeeb7cb86`）。
+该视图与权重训练时的 manifest 不同，复评显式启用 `--allow-dataset-mismatch`。
+生产权重的训练来源与新版 val、test 来源交集均为空。两版静态指标一致，243 张 val 的 F1@8 为
+`0.846898`，218 张 test 的 F1@8 为 `0.884983`，test Presence F1 为 `0.983213`。
+连续集使用本次快照的
+11 段、9 个来源，输入 `1088×608`，阈值 `0.92`，最小组件 8 像素，折线上限 32 条。
+两版均使用标注球框、颜色与亮脊补线、LK 光流。对有绳帧每隔 2 个原图像素采样，按命中点数汇总。
+
+| 连续集 | 帧数 | Centerline F1@2 / @4 / @8 | Chamfer / HD95（px） | 误检 / 漏检（帧） |
+| --- | ---: | ---: | ---: | ---: |
+| 主集 | 1,037 | 0.450663 / 0.691296 / 0.845008 | 13.62 / 67.93 | 3 / 13 |
+| 其中训练来源外 | 353 | 0.539145 / 0.775923 / 0.894077 | 18.39 / 109.46 | 0 / 1 |
+| 额外 20 个独立来源 | 240 | 0.455392 / 0.680752 / 0.811873 | 9.47 / 42.60 | 0 / 6 |
+
+主集最弱来源 DSCF7145 的 F1@8 为 `0.789071`，最低单段为池高宇 4200–4349
+片段的 `0.652501`。主集 Presence F1 为 `0.992188`，最长缺失和最大恢复延迟均为 4 帧，
+片段结束时仍有 2 次未恢复。新增 JN25 片段中，舞台标志造成远离绳线的误检，
+该段平均 HD95 达 `243.14 px`。独立短片每段只有 5 帧，主要用于几何复核。
+
+解码器按连通块维护路径优先级，仅重算取出路径后受影响的部分。243 张 val 图共得到 746 个骨架，
+广度优先遍历访问节点数从 264,404 次降至 130,230 次。复用相同概率图，按 ABBA 顺序测两轮，
+每版 4 次整集解码的耗时中位数从 2.702 秒降至 2.195 秒。沿线概率采样只扫描线段包围框及笔画边缘，
+达到折线上限的帧直接使用语义观测。
+
+RTX 4070 Laptop 上各取 100 帧，A 为原版，B 为优化版。按 ABBA 顺序，开启 CUDA Graph、
+检测和方向识别，追踪循环包含视频解码及写出。FPS 按总帧数除以累计循环时间计算。
+
+| 原视频片段 | A 两次 FPS | B 两次 FPS | 合并 FPS（A → B） | 每轮颜色及亮脊搜索次数（A → B） |
+| --- | ---: | ---: | ---: | ---: |
+| 唐浩翔 4K，4700 帧起 | 4.37 / 6.78 | 6.30 / 6.98 | 5.31 → 6.62 | 164 → 78 |
+| JN25 Toya 1080p，5744 帧起 | 8.75 / 9.14 | 9.89 / 10.04 | 8.94 → 9.96 | 192 → 168 |
+
+两段合计每版 400 帧，追踪循环从 6.67 提升至 7.95 FPS，计入加载和导出的总墙钟时间
+为 89.89 / 67.90 秒。4K 首轮较慢，耗时受冷启动和同机负载影响。两段每次运行的绳线记录逐帧一致，
+连续评估共 1,277 帧的预测 JSONL 逐字节相同。Jakub 和 JN25 Toya 同时出现在静态 test 和
+连续集的训练来源外子集中，两项分开统计。
+
+#### 生产权重选型（2026-11-14）
+
 生产权重从上一版 MobileNetV3-FPN 以 `960×544` 继续训练 4 轮，部署使用第 4 轮权重
 及阈值 `0.92`。数据为来源隔离的 829/178/179 张 reviewed train/val/test，
 初始化血缘对 val/test 的训练来源重叠均为空。静态复评使用 `1088×608` 输入，组件
@@ -129,6 +172,7 @@ Recall 为 `0.897801`，预测切换数为 `6`；最弱来源“邬聪聪” Acc
 - 连续集评估入口：`cli/tracking/evaluate_sequence.py`
 - 绳线训练：`runs/experiments/semantic_resolution_960x544_s20261114/run_manifest.json`
 - 绳线静态复评使用 `.\.venv\Scripts\python.exe -m cli.training.evaluate <run-dir> --device 0 --split <val-or-test>`，指标为运行目录内的 `<split>_semantic_metrics_v2.json`。上一权重运行目录为 `runs/experiments/semantic_retrain_manifest2689_e12_s20260830`。
+- 绳线解码复评见 `tmp/string_20261220/` 下的 `protocol.json`（快照、权重、命令）、`summary.json`（按来源与片段汇总）、`complexity.json`、`decoder.json` 及 `timing.json`。
 - 绳线连续集评估：`tmp/string_resolution_20261114/continuous_scale_960/pooled.json`
 - 绳线独立短片段评估：`tmp/string_resolution_20261114/secondary_scale_960/pooled.json`
 - 绳线晋升吞吐：`tmp/string_resolution_20261114/full_model_960_fps.json`

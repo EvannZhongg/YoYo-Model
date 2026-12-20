@@ -22,6 +22,7 @@ from string_segmentation.semantic_metrics import (
 from config import TRACKING_CONFIG
 from string_segmentation.semantic_model import (
     LetterboxMeta,
+    _skeleton_cover_paths,
     ReviewedStringDataset,
     apply_directional_motion_blur,
     labeled_string_sharpness,
@@ -92,6 +93,38 @@ class SemanticStringTests(unittest.TestCase):
 
         self.assertNotEqual(first, second)
         self.assertTrue(first.startswith("performer--run-10-20-"))
+
+    def test_polyline_support_includes_stroke_caps_and_clipped_edges(self):
+        meta = letterbox_metadata(80, 60, 40, 30)
+        probability = np.arange(1200, dtype=np.float32).reshape(30, 40) / 1200
+        points = [[-4, 12], [24, 24], [50, 2]]
+        mask = np.zeros_like(probability, dtype=np.uint8)
+        cv2.line(mask, (0, 6), (12, 12), 1, thickness=3)
+        cv2.line(mask, (12, 12), (25, 1), 1, thickness=3)
+        samples = probability[mask > 0]
+        support = polyline_probability_support(probability, meta, points, 0.4)
+        self.assertEqual(support["mean"], round(float(np.mean(samples)), 6))
+        self.assertEqual(support["fraction_at_threshold"], round(float(np.mean(samples >= 0.4)), 6))
+
+    def test_skeleton_cover_ranks_split_branches_before_export_sampling(self):
+        skeleton = np.zeros((10, 13), np.uint8)
+        skeleton[0, :] = 1
+        skeleton[:5, 6] = 1
+        skeleton[7, :4] = 1
+        skeleton[7, -2:] = 1
+        paths = _skeleton_cover_paths(skeleton, max_paths=3, max_points=2)
+        self.assertEqual([path.tolist() for path in paths], [
+            [[12, 0], [0, 0]],
+            [[6, 4], [6, 1]],
+            [[3, 7], [0, 7]],
+        ])
+
+    def test_skeleton_cover_separates_opposite_image_edges(self):
+        skeleton = np.array([[0, 0, 0, 1, 1], [1, 1, 0, 0, 0]], dtype=np.uint8)
+        paths = _skeleton_cover_paths(skeleton, max_paths=2, max_points=4)
+        self.assertEqual([path.tolist() for path in paths], [
+            [[4, 0], [3, 0]], [[1, 1], [0, 1]],
+        ])
 
     def test_polyline_probability_support_samples_source_space_geometry(self):
         probability = np.zeros((10, 10), dtype=np.float32)

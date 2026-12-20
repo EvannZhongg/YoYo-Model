@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import random
 from dataclasses import dataclass
@@ -562,7 +563,7 @@ def restore_coordinates(points: np.ndarray, meta: LetterboxMeta) -> list[list[fl
     values[:, 1] = (values[:, 1] - meta.pad_y) / max(meta.scale, 1e-6)
     values[:, 0] = np.clip(values[:, 0], 0, meta.original_width - 1)
     values[:, 1] = np.clip(values[:, 1], 0, meta.original_height - 1)
-    return [[round(float(x), 2), round(float(y), 2)] for x, y in values]
+    return [[round(x, 2), round(y, 2)] for x, y in values.tolist()]
 
 
 def polyline_probability_support(
@@ -580,11 +581,18 @@ def polyline_probability_support(
     values[:, 1] = values[:, 1] * float(meta.scale) + int(meta.pad_y)
     values[:, 0] = np.clip(values[:, 0], 0, probability.shape[1] - 1)
     values[:, 1] = np.clip(values[:, 1], 0, probability.shape[0] - 1)
-    mask = np.zeros(probability.shape, dtype=np.uint8)
     line_points = values.round().astype(np.int32)
+    thickness = max(1, int(thickness))
+    # Include the round end caps and preserve row-major sampling order.
+    x, y, width, height = cv2.boundingRect(line_points)
+    margin = (thickness + 1) // 2
+    left, top = max(0, x - margin), max(0, y - margin)
+    crop = probability[top : y + height + margin, left : x + width + margin]
+    mask = np.zeros(crop.shape, dtype=np.uint8)
+    line_points -= (left, top)
     for start, end in zip(line_points[:-1], line_points[1:]):
-        cv2.line(mask, tuple(start), tuple(end), 1, thickness=max(1, int(thickness)))
-    samples = probability[mask > 0]
+        cv2.line(mask, tuple(start), tuple(end), 1, thickness=thickness)
+    samples = crop[mask > 0]
     if not len(samples):
         return {}
     return {
@@ -659,79 +667,68 @@ def _skeleton_cover_paths(
     max_points: int,
 ) -> list[np.ndarray]:
     """Cover a branched skeleton with a bounded set of non-overlapping paths."""
-    coordinates = np.argwhere(skeleton > 0)
-    if len(coordinates) < 2:
+    rows, cols = np.nonzero(skeleton > 0)
+    if len(rows) < 2:
         return []
-    node_ids = np.full(skeleton.shape, -1, dtype=np.int32)
-    node_ids[coordinates[:, 0], coordinates[:, 1]] = np.arange(len(coordinates), dtype=np.int32)
-    adjacency: list[list[int]] = [[] for _ in range(len(coordinates))]
-    height, width = skeleton.shape
-    for index, (row, column) in enumerate(coordinates):
-        row = int(row)
-        column = int(column)
-        for neighbor_row in range(max(0, row - 1), min(height, row + 2)):
-            for neighbor_column in range(max(0, column - 1), min(width, column + 2)):
-                neighbor = int(node_ids[neighbor_row, neighbor_column])
-                if neighbor >= 0 and neighbor != index:
-                    adjacency[index].append(neighbor)
+    # One virtual empty column prevents horizontal wrap in the 8-neighbor lookup.
+    stride = skeleton.shape[1] + 1
+    nodes = (rows * stride + cols).tolist()
+    active = set(nodes)
+    offsets = (-stride - 1, -stride, -stride + 1, -1, 1, stride - 1, stride, stride + 1)
+    adjacency = {
+        node: [node + step for step in offsets if node + step in active]
+        for node in nodes
+    }
 
-    active = np.ones(len(coordinates), dtype=np.bool_)
-
-    def traverse(start: int, parents: np.ndarray | None = None) -> tuple[int, list[int]]:
-        visited = np.zeros(len(coordinates), dtype=np.bool_)
-        visited[start] = True
-        if parents is not None:
-            parents[start] = -1
+    def traverse(start: int) -> tuple[int, dict[int, int]]:
+        """Return the first pixel on the last BFS level and the traversal tree."""
+        parents = {start: -1}
         queue = [start]
-        distances = [0]
         farthest = start
-        farthest_distance = 0
+        next_level = 1
         for position, node in enumerate(queue):
-            distance = distances[position]
+            if position == next_level:
+                farthest = node
+                next_level = len(queue)
             for neighbor in adjacency[node]:
-                if not active[neighbor] or visited[neighbor]:
-                    continue
-                visited[neighbor] = True
-                if parents is not None:
+                if neighbor in active and neighbor not in parents:
                     parents[neighbor] = node
-                next_distance = distance + 1
-                queue.append(neighbor)
-                distances.append(next_distance)
-                if next_distance > farthest_distance:
-                    farthest = neighbor
-                    farthest_distance = next_distance
-        return farthest, queue
+                    queue.append(neighbor)
+        return farthest, parents
 
-    paths: list[np.ndarray] = []
-    while len(paths) < max(1, int(max_paths)):
-        largest_component: list[int] = []
-        first = -1
-        unseen = active.copy()
-        for start in np.flatnonzero(unseen):
-            if not unseen[start]:
+    # Break equal-size ties by the first pixel in raster order.
+    pending: list[tuple[int, int, int]] = []
+
+    def enqueue_components(ordered_nodes: list[int]) -> None:
+        seen = set()
+        for start in ordered_nodes:
+            if start in seen or start not in active:
                 continue
-            component_first, component = traverse(int(start))
-            unseen[component] = False
-            if len(component) > len(largest_component):
-                largest_component = component
-                first = component_first
-        if len(largest_component) < 2:
-            break
+            first, component = traverse(start)
+            seen.update(component)
+            if len(component) >= 2:
+                heapq.heappush(pending, (-len(component), start, first))
 
-        parents = np.full(len(coordinates), -1, dtype=np.int32)
-        second, _ = traverse(first, parents)
-        path_indices = []
-        current = second
+    enqueue_components(nodes)
+    paths: list[np.ndarray] = []
+    path_limit = max(1, int(max_paths))
+    point_limit = max(2, int(max_points))
+    while pending and len(paths) < path_limit:
+        _, _, first = heapq.heappop(pending)
+        current, parents = traverse(first)
+        path = []
         while current >= 0:
-            path_indices.append(current)
-            current = int(parents[current])
-        path_indices.reverse()
-        active[path_indices] = False
-        path = coordinates[path_indices][:, [1, 0]].astype(np.float32)
-        if len(path) > max(2, int(max_points)):
-            indices = np.linspace(0, len(path) - 1, max(2, int(max_points)), dtype=np.int32)
-            path = path[indices]
-        paths.append(path)
+            active.remove(current)
+            path.append(current)
+            current = parents[current]
+        # Only the component just cut can split. Remove all covered nodes
+        # before sampling the path for export.
+        if len(paths) + 1 < path_limit and len(parents) > len(path):
+            enqueue_components(sorted(parents.keys() & active))
+        path.reverse()
+        if len(path) > point_limit:
+            path = [path[i] for i in np.linspace(0, len(path) - 1, point_limit, dtype=np.int32)]
+        paths.append(np.asarray([(node % stride, node // stride) for node in path], dtype=np.float32))
     return paths
 
 
@@ -896,19 +893,15 @@ def semantic_mask_observation(
     selected = []
     selected_polygons = []
     selected_polylines = []
-    remaining_paths: list[list[list[float]]] = []
+    remaining_paths: list[list[np.ndarray]] = []
     for item in candidates[:component_limit]:
         polygon = restore_coordinates(item["polygon"], meta)
-        paths = [
-            restore_coordinates(path, meta)
-            for path in item["paths"]
-            if len(path) >= 2
-        ]
+        paths = [path for path in item["paths"] if len(path) >= 2]
         if len(polygon) < 3 or not paths:
             continue
         selected.append(item)
         selected_polygons.append(polygon)
-        selected_polylines.append(paths[0])
+        selected_polylines.append(restore_coordinates(paths[0], meta))
         remaining_paths.append(paths[1:])
     if not selected:
         return None
@@ -917,7 +910,7 @@ def semantic_mask_observation(
         for paths in remaining_paths:
             if not paths or len(selected_polylines) >= component_limit:
                 continue
-            selected_polylines.append(paths.pop(0))
+            selected_polylines.append(restore_coordinates(paths.pop(0), meta))
             added = True
         if not added:
             break
