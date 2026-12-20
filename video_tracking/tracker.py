@@ -62,6 +62,7 @@ LOG_FILE = BASE_DIR / "track_video.log"
 YOYO_TEMPORAL_TRUST_CONFIDENCE = 0.50
 YOYO_LOW_CONFIDENCE_RESCUE = 0.03
 YOYO_LOW_CONFIDENCE_MAX_DISTANCE = 1.5
+YOYO_CLASSES = {"yoyo", "yo-yo", "yoyo_body"}
 POSE_EDGES = (
     (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
     (5, 11), (6, 12), (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
@@ -663,6 +664,7 @@ def _draw_frame(
     output_size: tuple[int, int] | None = None,
     pose: list[dict[str, Any]] | None = None,
     trick_orientation: dict[str, Any] | None = None,
+    minimum_confidence: float = 0.0,
 ) -> np.ndarray:
     source_height, source_width = frame.shape[:2]
     output_width, output_height = output_size or (source_width, source_height)
@@ -681,6 +683,8 @@ def _draw_frame(
         return points.round().astype(np.int32)
 
     for detection in detections:
+        if detection["confidence"] < minimum_confidence and not detection.get("selection_source"):
+            continue
         x1, y1, x2, y2 = [int(value) for value in scaled_points(np.asarray(detection["bbox"]).reshape(2, 2)).reshape(-1)]
         class_id = detection["class_id"]
         color = class_colors.setdefault(class_id, ((37 * (class_id + 1)) % 255, 180, 255))
@@ -831,6 +835,16 @@ def _carry_preferred_track_id(
     return True
 
 
+def _tracking_detections(result: Any, confidence: float) -> tuple[list[dict[str, Any]], Any]:
+    """Keep rescue candidates on a miss, but only send primary boxes to ByteTrack."""
+    result = result.cpu()
+    primary = result[result.boxes.conf > confidence]
+    detections = detector_extract_detections(primary, result.names)
+    if len(primary) < len(result) and not any(d["class_name"].lower() in YOYO_CLASSES for d in detections):
+        detections = detector_extract_detections(result, result.names)
+    return detections, primary
+
+
 def _pick_yoyo(
     detections: list[dict[str, Any]],
     preferred_track_id: int | None = None,
@@ -838,7 +852,7 @@ def _pick_yoyo(
     temporal_reference_trusted: bool = False,
     minimum_confidence: float = 0.0,
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    yoyos = [item for item in detections if item["class_name"].lower() in {"yoyo", "yo-yo", "yoyo_body"}]
+    yoyos = [item for item in detections if item["class_name"].lower() in YOYO_CLASSES]
     if not yoyos:
         return None, ["no_yoyo"]
     yoyos.sort(key=lambda item: item["confidence"], reverse=True)
@@ -1018,9 +1032,9 @@ def track_video(
     if not weights_path.exists():
         raise FileNotFoundError(f"YOLO weights not found: {weights_path}")
     from ultralytics import YOLO
+    from yoyo_detection.video_predictor import VideoDetectionPredictor
 
     model = YOLO(str(weights_path))
-    class_names = {int(key): str(value) for key, value in dict(getattr(model, "names", {}) or {}).items()}
     pose_model, pose_error = (
         _load_rtmpose_model(pose_weights_path, device, pose_detector_path)
         if enable_pose else (None, None)
@@ -1161,7 +1175,8 @@ def track_video(
         )
         kwargs: dict[str, Any] = {
             "source": frame,
-            "conf": confidence,
+            "conf": min(confidence, YOYO_LOW_CONFIDENCE_RESCUE) if selected_yoyo_trusted else confidence,
+            "predictor": VideoDetectionPredictor if weights_path.suffix == ".pt" else None,
             "iou": iou,
             "imgsz": imgsz,
             "augment": False,
@@ -1170,21 +1185,8 @@ def track_video(
         if device:
             kwargs["device"] = device
         result = model.predict(**kwargs)[0]
-        detections_raw = detector_extract_detections(result, class_names)
-        ultralytics_detections = sv.Detections.from_ultralytics(result)
-        primary_yoyo = [
-            item for item in detections_raw
-            if item["class_name"].lower() in {"yoyo", "yo-yo", "yoyo_body"}
-            and float(item.get("confidence", 0.0)) >= float(confidence)
-        ]
-        if not primary_yoyo and selected_yoyo_trusted:
-            rescue_kwargs = dict(kwargs)
-            rescue_kwargs["conf"] = YOYO_LOW_CONFIDENCE_RESCUE
-            rescue_result = model.predict(**rescue_kwargs)[0]
-            detections_raw.extend(detector_extract_detections(rescue_result, class_names))
-        if len(ultralytics_detections):
-            ultralytics_detections = ultralytics_detections[ultralytics_detections.confidence >= float(confidence)]
-        tracked = tracker.update_with_detections(ultralytics_detections)
+        detections_raw, primary = _tracking_detections(result, confidence)
+        tracked = tracker.update_with_detections(sv.Detections.from_ultralytics(primary))
         _assign_tracker_ids(detections_raw, tracked)
         yoyo, flags = _pick_yoyo(
             detections_raw,
@@ -1493,6 +1495,7 @@ def track_video(
                 (output_width, output_height),
                 pose,
                 trick_orientation,
+                minimum_confidence=confidence,
             )
         )
         previous_center = center
@@ -1574,6 +1577,7 @@ def track_video(
             "iou": iou,
             "imgsz": imgsz,
             "device": device,
+            "detection_cuda_graph": getattr(model.predictor, "cuda_graph", None) is not None,
             "yoyo_temporal_selection": {
                 "enabled": True,
                 "score": "log_confidence_minus_1.5_normalized_center_distance",

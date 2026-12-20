@@ -1,14 +1,21 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
+import torch
+from ultralytics.engine.results import Results
+from ultralytics.models.yolo.detect import DetectionPredictor
 
 from string_segmentation.semantic_model import inference_parameters
 from video_tracking.tracker import (
     _assign_tracker_ids,
     _carry_preferred_track_id,
+    _draw_frame,
     _pick_yoyo,
+    _tracking_detections,
 )
+from yoyo_detection.video_predictor import VideoDetectionPredictor
 
 
 def detection(bbox, confidence=0.9):
@@ -22,6 +29,53 @@ def detection(bbox, confidence=0.9):
 
 
 class YoyoSelectionTests(unittest.TestCase):
+    def test_primary_box_excludes_weak_distractor_from_tracking_and_export(self):
+        result = Results(
+            np.zeros((64, 64, 3), dtype=np.uint8), "frame.jpg", {0: "yoyo"},
+            boxes=torch.tensor([[10, 10, 30, 30, 0.9, 0], [40, 40, 60, 60, 0.12, 0]]),
+        )
+        detections, primary = _tracking_detections(result, 0.15)
+        self.assertEqual(len(primary), 1)
+        self.assertEqual([d["bbox"] for d in detections], [[10, 10, 30, 30]])
+
+    def test_rescue_box_is_available_to_selection_only(self):
+        result = Results(
+            np.zeros((64, 64, 3), dtype=np.uint8), "frame.jpg", {0: "yoyo"},
+            boxes=torch.tensor([[10, 10, 30, 30, 0.08, 0]]),
+        )
+        detections, primary = _tracking_detections(result, 0.15)
+        self.assertEqual(len(primary), 0)
+        selected, flags = _pick_yoyo(
+            detections, previous_bbox=[9, 9, 29, 29], temporal_reference_trusted=True, minimum_confidence=0.15
+        )
+        self.assertEqual(selected["bbox"], [10, 10, 30, 30])
+        self.assertIn("low_confidence_temporal_rescue", flags)
+
+    def test_preview_draws_only_selected_rescue_and_keeps_raw_candidates(self):
+        frame = np.zeros((100, 240, 3), dtype=np.uint8)
+        candidates = [detection([20, 40, 50, 70], 0.08), detection([160, 40, 190, 70], 0.12)]
+        _pick_yoyo(candidates, previous_bbox=[21, 41, 51, 71], temporal_reference_trusted=True, minimum_confidence=0.15)
+        preview = _draw_frame(frame, candidates, [], None, {}, {}, 30, 2, 0.5, minimum_confidence=0.15)
+        self.assertTrue(preview[70, 20].any())
+        self.assertFalse(preview[70, 160].any())
+        self.assertEqual(len(candidates), 2)
+
+    def test_video_graph_replays_same_shape_and_releases_on_resolution_change(self):
+        predictor = VideoDetectionPredictor()
+        frames = [SimpleNamespace(is_cuda=True, device="cuda:0", shape=(1, 3, h, 1024)) for h in (576, 576, 768)]
+        graph = Mock()
+        with (
+            patch("torch.cuda.device"),
+            patch("torch.cuda.make_graphed_callables", return_value=graph) as capture,
+            patch.object(DetectionPredictor, "inference") as eager,
+        ):
+            for frame in frames:
+                predictor.inference(frame)
+            capture.assert_called_once()
+            self.assertEqual(graph.call_count, 2)
+            eager.assert_called_once_with(frames[2])
+            self.assertIsNone(predictor.cuda_graph)
+
     def test_overlapping_predictions_are_one_yoyo(self):
         selected, flags = _pick_yoyo(
             [
